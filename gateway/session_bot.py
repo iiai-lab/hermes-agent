@@ -367,8 +367,9 @@ def _local_reset_lineage(store, hops, route):
         elif parent.end_reason != 'compression' or not store.lineage.is_compression_child(child):
             return False
     tip = store.sessions.get(hops[-1])
-    # An archived tip is retired (the title lookup skips it): it is not a living continuation.
-    return tip is not None and tip.end_reason is None and not tip.archived
+    # A tip archived on purpose is retired (the title lookup skips it): not a living continuation.
+    # The idle sweep's auto-archive is undone by re-activation, so that row is still alive.
+    return tip is not None and tip.end_reason is None and not (tip.archived and not tip.auto_archived)
 
 
 def _place_bot_chat_title(store, holder_id, tip_id):

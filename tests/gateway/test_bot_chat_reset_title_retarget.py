@@ -187,3 +187,16 @@ async def test_an_archived_tip_is_not_a_living_continuation(headless):
     assert refused.value.reason == 'admission_conflict'
     assert db.sessions.get_by_title('Bot Chat').session_id == parent
     assert session_row(db, tip)['title'] != 'Bot Chat'
+
+
+@pytest.mark.asyncio
+async def test_an_auto_archived_tip_is_still_a_living_continuation(headless):
+    """The idle sweep's auto-archive is undone by re-activation (the title lookup keeps such a row),
+    so delivery still reaches the tip, unlike a tip the user archived on purpose."""
+    db = headless.authority.persistence
+    logical, _parent, tip = await _reset_bot_chat(headless)
+    db.maintenance.auto_archive_lineage(tip)
+    assert session_row(db, tip)['auto_archived']
+    record = await _deliver(headless.authority, '6')
+    assert record['session_id'] == logical, record
+    assert _admitted_target(db, logical, '6') == tip
