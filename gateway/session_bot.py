@@ -6,6 +6,7 @@ admission is the only consumer; unknown execution is never retried as inference.
 import asyncio
 from collections.abc import Mapping
 from functools import partial
+from itertools import pairwise
 import logging
 from pathlib import Path
 import time
@@ -356,7 +357,7 @@ def _local_reset_lineage(store, hops, route):
     """*hops* starts at a session_reset ancestor and ends at an open row on *route*.
 
     Each step is that ancestor's reset child, or a compression continuation of the previous hop."""
-    for parent_id, child_id in zip(hops, hops[1:]):
+    for parent_id, child_id in pairwise(hops):
         parent, child = store.sessions.get(parent_id), store.sessions.get(child_id)
         if parent is None or child is None or child.session_key != route:
             return False
@@ -373,9 +374,11 @@ def _place_bot_chat_title(store, holder_id, tip_id):
     """The canonical title stayed on a reset ancestor. Name that row aside, as a move-aside does,
     and put ``Bot Chat`` on the living tip. The aside name is freed again if the tip cannot take it."""
     from persistence.conversation.sessions import CanonicalTitleLocked, TitleConflict
-    holder = store.sessions.get(holder_id)
+    holder, tip = store.sessions.get(holder_id), store.sessions.get(tip_id)
+    # A tip that already carries a name (the user's rename, or an auto-title) keeps it: delivery
+    # still reaches the tip, and the title stays on the ancestor rather than overwrite that name.
     if (holder_id == tip_id or holder is None or holder.title != 'Bot Chat'
-            or store.sessions.get(tip_id) is None
+            or tip is None or tip.title
             or store.sessions.title_holder('Bot Chat', excluding=holder_id) is not None):
         return
     if not _displace_bot_chat(store, holder_id):
@@ -383,7 +386,10 @@ def _place_bot_chat_title(store, holder_id, tip_id):
     try:
         store.sessions.set_title(tip_id, 'Bot Chat')
     except (TitleConflict, CanonicalTitleLocked, AuthorityRefusal):
-        store.sessions.set_title(holder_id, 'Bot Chat')
+        try:
+            store.sessions.set_title(holder_id, 'Bot Chat')
+        except (TitleConflict, CanonicalTitleLocked, AuthorityRefusal):
+            pass  # the title moved meanwhile: nothing left to restore
 
 
 def _pinned_reset_ancestor(authority, pinned, entry_id):

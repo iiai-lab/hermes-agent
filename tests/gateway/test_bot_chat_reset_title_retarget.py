@@ -130,7 +130,7 @@ async def test_the_title_move_runs_off_the_owner_loop(headless, monkeypatch):
     """The two-write title move (rename the ancestor, title the tip) is a ledger write: it must run
     in a worker thread, not on the owner loop (N90)."""
     import threading
-    import gateway.session_bot as session_bot
+    from gateway import session_bot
     logical, _parent, _tip = await _reset_bot_chat(headless)
     threads = []
     real = session_bot._place_bot_chat_title
@@ -158,3 +158,17 @@ async def test_a_pin_of_the_reset_ancestor_is_delivered_after_the_title_already_
         id='9' * 32, profile=served_profile_name(home), message='cron retry', session_id=parent))
     assert record['session_id'] == logical, record
     assert _admitted_target(db, logical, '9') == tip
+
+
+@pytest.mark.asyncio
+async def test_a_named_tip_keeps_its_name_and_still_receives_the_delivery(headless):
+    """The title move never overwrites a name the living tip already carries (the user's rename or
+    an auto-title): delivery reaches the tip and the title stays on the reset ancestor."""
+    db = headless.authority.persistence
+    logical, parent, tip = await _reset_bot_chat(headless)
+    db.sessions.set_title(tip, 'My own notes')
+    record = await _deliver(headless.authority, '8')
+    assert record['session_id'] == logical, record
+    assert _admitted_target(db, logical, '8') == tip
+    assert session_row(db, tip)['title'] == 'My own notes'
+    assert db.sessions.get_by_title('Bot Chat').session_id == parent
