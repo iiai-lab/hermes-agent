@@ -198,7 +198,10 @@ async def _target(authority, actor):
         # local route: delivery follows the reset child and its compression tip.
         tip_id = _bot_chat_delivery_tip(store, row.session_id)
         if tip_id != store.lineage.tip(row.session_id):
-            _place_bot_chat_title(store, row.session_id, tip_id)
+            # Two ledger writes (rename the ancestor, title the tip): off the owner loop (N90), as
+            # ``_create_bot_chat`` does the same pair.
+            from gateway.session_runtime_workers import tracked_write
+            await tracked_write(authority, partial(_place_bot_chat_title, store, row.session_id, tip_id))
         target = store.sessions.get(tip_id)
         if target is None:
             raise AuthorityRefusal('not_found')
@@ -383,17 +386,17 @@ def _place_bot_chat_title(store, holder_id, tip_id):
         store.sessions.set_title(holder_id, 'Bot Chat')
 
 
-def _pinned_reset_ancestor(authority, holder, pinned, entry_id):
-    """*pinned* is the session_reset ancestor the Bot Chat title was left on, and *entry_id* is
-    the living continuation of that same local route. The producer read the ancestor before this
-    delivery moved the title, the same window ``_moved_aside_by_this_door`` allows."""
-    if holder is None or not pinned or pinned == entry_id:
+def _pinned_reset_ancestor(authority, pinned, entry_id):
+    """*pinned* is a session_reset ancestor of the local route *entry_id* now serves: its compression
+    tip is a reset ancestor whose living continuation is *entry_id*. It does not depend on who holds
+    the Bot Chat title, so an intent file written before the title moved (it persists the ancestor
+    id and retries with it) is still delivered rather than refused ``admission_conflict`` forever."""
+    if not pinned or pinned == entry_id:
         return False
     store = authority_persistence(authority)
-    reset_tip = store.lineage.tip(holder.session_id)
-    if pinned not in (holder.session_id, reset_tip):
+    if store.sessions.get(pinned) is None:
         return False
-    return _living_reset_continuation(store, reset_tip) == entry_id
+    return _living_reset_continuation(store, store.lineage.tip(pinned)) == entry_id
 
 
 def _moved_aside_by_this_door(authority, holder, pinned):
@@ -957,7 +960,7 @@ async def _deliver(connection, params):
             pinned = params.get('session_id', entry.session_id)
             if (pinned != entry.session_id
                     and not _moved_aside_by_this_door(authority, holder, pinned)
-                    and not _pinned_reset_ancestor(authority, holder, pinned, entry.session_id)):
+                    and not _pinned_reset_ancestor(authority, pinned, entry.session_id)):
                 raise AuthorityRefusal('admission_conflict')
             return await _admit(authority, actor, home, root, key, message, ref, live, entry, author=author,
                                 notification_category=category)

@@ -100,6 +100,18 @@ async def test_a_pin_of_the_reset_ancestor_still_reaches_the_living_tip(headless
 
 
 @pytest.mark.asyncio
+async def test_bot_chat_tip_names_the_living_tip_while_the_title_is_on_the_reset_ancestor(headless):
+    """Cron discovery (_bot_chat_tip / find_canonical_live_owner) must pin the living tip,
+    not the session_reset ancestor that still holds the canonical title."""
+    from tools.bot_live_delivery import _bot_chat_tip
+    db = headless.authority.persistence
+    _logical, parent, tip = await _reset_bot_chat(headless)
+    home = db.scope.profile_dir
+    assert db.sessions.get_by_title('Bot Chat').session_id == parent
+    assert _bot_chat_tip(home) == tip
+
+
+@pytest.mark.asyncio
 async def test_a_pin_of_an_unrelated_session_is_still_admission_conflict(headless):
     db = headless.authority.persistence
     logical, _parent, tip = await _reset_bot_chat(headless)
@@ -111,3 +123,38 @@ async def test_a_pin_of_an_unrelated_session_is_still_admission_conflict(headles
     assert refused.value.reason == 'admission_conflict'
     assert _admitted_target(db, logical, 'a') != '20260101_000000_unrelated'
     assert db.sessions.get(tip) is not None
+
+
+@pytest.mark.asyncio
+async def test_the_title_move_runs_off_the_owner_loop(headless, monkeypatch):
+    """The two-write title move (rename the ancestor, title the tip) is a ledger write: it must run
+    in a worker thread, not on the owner loop (N90)."""
+    import threading
+    import gateway.session_bot as session_bot
+    logical, _parent, _tip = await _reset_bot_chat(headless)
+    threads = []
+    real = session_bot._place_bot_chat_title
+
+    def spy(*args, **kwargs):
+        threads.append(threading.current_thread())
+        return real(*args, **kwargs)
+    monkeypatch.setattr(session_bot, '_place_bot_chat_title', spy)
+    record = await _deliver(headless.authority, 'e')
+    assert record['session_id'] == logical, record
+    assert threads and all(t is not threading.main_thread() for t in threads)
+
+
+@pytest.mark.asyncio
+async def test_a_pin_of_the_reset_ancestor_is_delivered_after_the_title_already_moved(headless):
+    """An intent written before the title moved keeps its ancestor pin on every retry. Once the
+    title is on the living tip the pin must still reach it, not refuse ``admission_conflict``."""
+    db = headless.authority.persistence
+    logical, parent, tip = await _reset_bot_chat(headless)
+    first = await _deliver(headless.authority, 'f')  # moves the title to the living tip
+    assert first['session_id'] == logical
+    assert db.sessions.get_by_title('Bot Chat').session_id == tip
+    home = Path(store_location(db.scope)).parent.resolve()
+    record = await deliver(_headless_gateway._local_owner(headless.authority), dict(
+        id='9' * 32, profile=served_profile_name(home), message='cron retry', session_id=parent))
+    assert record['session_id'] == logical, record
+    assert _admitted_target(db, logical, '9') == tip
