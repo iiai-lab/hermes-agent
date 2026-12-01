@@ -36,7 +36,12 @@ def _bot_chat_tip(home: Path) -> str | None:
         return None
     with open_persistence_reader(home) as store:
         row = store.sessions.get_by_title('Bot Chat')
-        return store.lineage.tip(row.session_id) if row else None
+        if row is None:
+            return None
+        # Same resolution the deliver door uses: a title left on a session_reset ancestor
+        # names the living continuation of that local route, not the dead row.
+        from gateway.session_bot import _bot_chat_delivery_tip
+        return _bot_chat_delivery_tip(store, row.session_id)
 
 
 def find_canonical_live_owner(profile_home: Path | str) -> dict[str, Any] | None:

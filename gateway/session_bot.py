@@ -6,6 +6,7 @@ admission is the only consumer; unknown execution is never retried as inference.
 import asyncio
 from collections.abc import Mapping
 from functools import partial
+from itertools import pairwise
 import logging
 from pathlib import Path
 import time
@@ -194,7 +195,15 @@ async def _target(authority, actor):
         if (ref := await _create_bot_chat(authority, actor)) is None:
             row = store.sessions.get_by_title('Bot Chat')
     if ref is None:
-        target = store.sessions.get(store.lineage.tip(row.session_id))
+        # lineage.tip stops at session_reset. A title left on that ancestor still names this
+        # local route: delivery follows the reset child and its compression tip.
+        tip_id = _bot_chat_delivery_tip(store, row.session_id)
+        if tip_id != store.lineage.tip(row.session_id):
+            # Two ledger writes (rename the ancestor, title the tip): off the owner loop (N90), as
+            # ``_create_bot_chat`` does the same pair.
+            from gateway.session_runtime_workers import tracked_write
+            await tracked_write(authority, partial(_place_bot_chat_title, store, row.session_id, tip_id))
+        target = store.sessions.get(tip_id)
         if target is None:
             raise AuthorityRefusal('not_found')
         from gateway.session_local_migration import resolve_local_target
@@ -308,6 +317,97 @@ def _kept_local_history(own_profile, row, rule, subject=None):
             continue
         return True
     return False
+
+
+def _bot_chat_delivery_tip(store, session_id):
+    """The Bot Chat a delivery names.
+
+    The compression tip, unless that tip is a ``session_reset`` ancestor of the same local route
+    with a living continuation (its reset child, then that child's compression tip). ``lineage.tip``
+    does not cross a reset: a resume must not stitch those conversations together. The local
+    receipt still does, and that is the chat the route's session store names."""
+    tip = store.lineage.tip(session_id)
+    return _living_reset_continuation(store, tip) or tip
+
+
+def _living_reset_continuation(store, session_id):
+    """The open local-route target past a ``session_reset`` ancestor, else None.
+
+    The walk is the receipt's own lineage (reset child, then compression), never ``lineage.tip``."""
+    row = store.sessions.get(session_id)
+    if row is None or row.end_reason != 'session_reset' or not row.session_key:
+        return None
+    try:
+        receipt = store.bindings.receipt(store.bindings.lineage_owner(session_id))
+    except AuthorityRefusal:
+        return None
+    lineage = [str(sid) for sid in receipt.lineage]
+    target = str(receipt.current_target)
+    if session_id not in lineage or target not in lineage:
+        return None
+    if lineage.index(target) <= lineage.index(session_id):
+        return None
+    hops = lineage[lineage.index(session_id):lineage.index(target) + 1]
+    if not _local_reset_lineage(store, hops, row.session_key):
+        return None
+    return target
+
+
+def _local_reset_lineage(store, hops, route):
+    """*hops* starts at a session_reset ancestor and ends at an open row on *route*.
+
+    Each step is that ancestor's reset child, or a compression continuation of the previous hop."""
+    for parent_id, child_id in pairwise(hops):
+        parent, child = store.sessions.get(parent_id), store.sessions.get(child_id)
+        if parent is None or child is None or child.session_key != route:
+            return False
+        if parent.end_reason == 'session_reset':
+            if str(child.reset_from or '') != parent_id:
+                return False
+        elif parent.end_reason != 'compression' or not store.lineage.is_compression_child(child):
+            return False
+    tip = store.sessions.get(hops[-1])
+    # A tip archived on purpose is retired (the title lookup skips it): not a living continuation.
+    # The idle sweep's auto-archive is undone by re-activation, so that row is still alive.
+    # A tip only closed (``tui_close``, ``cli_close``...) is resumable: the next admitted turn reopens
+    # it, as on the non-reset path. A reset or compression end means the receipt is stale.
+    return (tip is not None and not (tip.archived and not tip.auto_archived)
+            and tip.end_reason not in ('session_reset', 'compression'))
+
+
+def _place_bot_chat_title(store, holder_id, tip_id):
+    """The canonical title stayed on a reset ancestor. Name that row aside, as a move-aside does,
+    and put ``Bot Chat`` on the living tip. The aside name is freed again if the tip cannot take it."""
+    from persistence.conversation.sessions import CanonicalTitleLocked, TitleConflict
+    holder, tip = store.sessions.get(holder_id), store.sessions.get(tip_id)
+    # A tip that already carries a name (the user's rename, or an auto-title) keeps it: delivery
+    # still reaches the tip, and the title stays on the ancestor rather than overwrite that name.
+    if (holder_id == tip_id or holder is None or holder.title != 'Bot Chat'
+            or tip is None or tip.title
+            or store.sessions.title_holder('Bot Chat', excluding=holder_id) is not None):
+        return
+    if not _displace_bot_chat(store, holder_id):
+        return
+    try:
+        store.sessions.set_title(tip_id, 'Bot Chat')
+    except (TitleConflict, CanonicalTitleLocked, AuthorityRefusal):
+        try:
+            store.sessions.set_title(holder_id, 'Bot Chat')
+        except (TitleConflict, CanonicalTitleLocked, AuthorityRefusal):
+            pass  # the title moved meanwhile: nothing left to restore
+
+
+def _pinned_reset_ancestor(authority, pinned, entry_id):
+    """*pinned* is a session_reset ancestor of the local route *entry_id* now serves: its compression
+    tip is a reset ancestor whose living continuation is *entry_id*. It does not depend on who holds
+    the Bot Chat title, so an intent file written before the title moved (it persists the ancestor
+    id and retries with it) is still delivered rather than refused ``admission_conflict`` forever."""
+    if not pinned or pinned == entry_id:
+        return False
+    store = authority_persistence(authority)
+    if store.sessions.get(pinned) is None:
+        return False
+    return _living_reset_continuation(store, store.lineage.tip(pinned)) == entry_id
 
 
 def _moved_aside_by_this_door(authority, holder, pinned):
@@ -869,7 +969,9 @@ async def _deliver(connection, params):
             holder = authority_persistence(authority).sessions.get_by_title('Bot Chat')
             ref, live, entry = await _target(authority, actor)
             pinned = params.get('session_id', entry.session_id)
-            if pinned != entry.session_id and not _moved_aside_by_this_door(authority, holder, pinned):
+            if (pinned != entry.session_id
+                    and not _moved_aside_by_this_door(authority, holder, pinned)
+                    and not _pinned_reset_ancestor(authority, pinned, entry.session_id)):
                 raise AuthorityRefusal('admission_conflict')
             return await _admit(authority, actor, home, root, key, message, ref, live, entry, author=author,
                                 notification_category=category)
