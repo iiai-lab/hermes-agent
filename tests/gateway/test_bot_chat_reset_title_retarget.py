@@ -200,3 +200,16 @@ async def test_an_auto_archived_tip_is_still_a_living_continuation(headless):
     record = await _deliver(headless.authority, '6')
     assert record['session_id'] == logical, record
     assert _admitted_target(db, logical, '6') == tip
+
+
+@pytest.mark.asyncio
+async def test_a_closed_but_not_archived_tip_is_still_a_living_continuation(headless):
+    """A tip the user only closed (``tui_close``) is resumable: the first admitted turn reopens it,
+    as on the non-reset path. Delivery reaches it and the canonical title moves onto it."""
+    db = headless.authority.persistence
+    logical, _parent, tip = await _reset_bot_chat(headless)
+    db.sessions.end(tip, 'tui_close')
+    record = await _deliver(headless.authority, '5')
+    assert record['session_id'] == logical, record
+    assert _admitted_target(db, logical, '5') == tip
+    assert db.sessions.get_by_title('Bot Chat').session_id == tip

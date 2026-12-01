@@ -369,7 +369,10 @@ def _local_reset_lineage(store, hops, route):
     tip = store.sessions.get(hops[-1])
     # A tip archived on purpose is retired (the title lookup skips it): not a living continuation.
     # The idle sweep's auto-archive is undone by re-activation, so that row is still alive.
-    return tip is not None and tip.end_reason is None and not (tip.archived and not tip.auto_archived)
+    # A tip only closed (``tui_close``, ``cli_close``...) is resumable: the next admitted turn reopens
+    # it, as on the non-reset path. A reset or compression end means the receipt is stale.
+    return (tip is not None and not (tip.archived and not tip.auto_archived)
+            and tip.end_reason not in ('session_reset', 'compression'))
 
 
 def _place_bot_chat_title(store, holder_id, tip_id):
