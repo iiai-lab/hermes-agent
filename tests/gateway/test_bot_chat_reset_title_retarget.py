@@ -172,3 +172,18 @@ async def test_a_named_tip_keeps_its_name_and_still_receives_the_delivery(headle
     assert _admitted_target(db, logical, '8') == tip
     assert session_row(db, tip)['title'] == 'My own notes'
     assert db.sessions.get_by_title('Bot Chat').session_id == parent
+
+
+@pytest.mark.asyncio
+async def test_an_archived_tip_is_not_a_living_continuation(headless):
+    """A user-archived tip is retired (the title lookup skips it). Delivery is refused as before
+    (``admission_conflict``) instead of moving the canonical title onto it, which would drop the
+    Bot Chat from the title lookup and split the next beats across two chats."""
+    db = headless.authority.persistence
+    _logical, parent, tip = await _reset_bot_chat(headless)
+    db.sessions.set_archived(tip, True)
+    with pytest.raises(AuthorityRefusal) as refused:
+        await _deliver(headless.authority, '7')
+    assert refused.value.reason == 'admission_conflict'
+    assert db.sessions.get_by_title('Bot Chat').session_id == parent
+    assert session_row(db, tip)['title'] != 'Bot Chat'
