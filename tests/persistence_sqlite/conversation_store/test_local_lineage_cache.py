@@ -1,6 +1,7 @@
 """The SQLite backend's session listings and counts scan reset receipts once while the store is unchanged, and a
 read-only open of a legacy database reads its lineage projection without a schema change."""
 import json
+import random
 import sqlite3
 
 import pytest
@@ -194,3 +195,201 @@ def test_local_lineage_work_does_not_scale_with_single_segment_receipts(db):
     # SQLite VM steps, not elapsed time: an index seek stays bounded as the
     # store accumulates receipts without resets; the old JSON scan is O(rows).
     assert after_steps - before_steps < 100, (before_steps, after_steps)
+
+
+END_REASONS = [None, 'session_reset', 'compression', 'idle', 'user']
+
+
+def _reference_local_lineage_index(conn):
+    """Verbatim copy of the pre-rewrite local_lineage_index, kept as the identity oracle: the
+    rewritten projection must return exactly this (superseded, heads) on every corpus shape."""
+    superseded, heads = set(), {}
+    rows = conn.execute(
+        f"SELECT value FROM state_meta WHERE {LOCAL_LINEAGE_LEN_EXPR} > 1"
+    ).fetchall()
+    for (raw,) in rows:
+        receipt = json.loads(raw)
+        owner, lineage = receipt.get('session_id'), receipt.get('lineage')
+        if not isinstance(owner, str) or not all(isinstance(sid, str) for sid in lineage):
+            continue
+        marks = ','.join('?' * len(lineage))
+        ended = dict(conn.execute(f'SELECT id,end_reason FROM sessions WHERE id IN ({marks})', lineage).fetchall())
+        starts = [sid for i, sid in enumerate(lineage) if i == 0 or ended.get(lineage[i - 1]) == 'session_reset']
+        superseded.update(starts[:-1])
+        heads[starts[-1]] = (owner, lineage)
+    return superseded, heads
+
+
+def _seed_lineage_corpus(conn, seed):
+    """Fixed-seed receipt corpus over every contract shape: valid single- and multi-segment
+    lineages with and without session_reset marks, ids missing from sessions, duplicated ids,
+    broken JSON, non-array lineages, non-string elements and owners, four receipts sharing one
+    head, single-segment snapshots, and foreign-prefix rows the scan must skip. Receipts go in
+    in seeded shuffle order so rowid order does not coincide with scan order."""
+    rng = random.Random(seed)
+    # H stays absent from sessions on purpose; 'a'/'b' only exist for receipts that must be skipped whole.
+    session_rows = {'a': 'session_reset', 'b': None, 'g1': 'session_reset', 'g2': 'session_reset',
+                    'b1': 'session_reset', 'a1': None, 'q1': None}
+    receipts = []
+    for i in range(24):
+        length = rng.randint(2, 6)
+        lineage = [f's{i}-{k}' for k in range(length)]
+        if rng.random() < 0.25:
+            lineage[-1] = lineage[0]
+        for sid in dict.fromkeys(lineage):
+            if sid not in session_rows and rng.random() < 0.75:
+                session_rows[sid] = rng.choice(END_REASONS)
+        owner = lineage[0] if rng.random() < 0.7 else f'owner-{i}'
+        receipts.append((f'ok-{i}', {'session_id': owner, 'lineage': lineage,
+                                     'policy': {'blob': 'x' * rng.randint(64, 512)}}))
+    receipts.extend([
+        ('head-long', {'session_id': 'ho-long', 'lineage': ['q1', 'g1', 'g2', 'H']}),
+        ('head-mid-b', {'session_id': 'ho-b', 'lineage': ['g1', 'b1', 'H']}),
+        ('head-short', {'session_id': 'ho-short', 'lineage': ['g1', 'H']}),
+        ('head-mid-a', {'session_id': 'ho-a', 'lineage': ['a1', 'g2', 'H']}),
+    ])
+    receipts.extend([
+        ('odd-broken', None),
+        ('odd-lineage-str', {'session_id': 'x', 'lineage': 'nl'}),
+        ('odd-lineage-num', {'session_id': 'x', 'lineage': 7}),
+        ('odd-lineage-obj', {'session_id': 'x', 'lineage': {'a': 1}}),
+        ('odd-lineage-null', {'session_id': 'x', 'lineage': None}),
+        ('odd-no-lineage', {'session_id': 'x'}),
+        ('odd-one', {'session_id': 'x', 'lineage': ['one']}),
+        ('odd-empty', {'session_id': 'x', 'lineage': []}),
+        ('odd-nums', {'session_id': 'x', 'lineage': [1, 2]}),
+        ('odd-bools', {'session_id': 'x', 'lineage': [True, None]}),
+        ('odd-mixed', {'session_id': 'x', 'lineage': ['a', 3]}),
+        ('odd-null-el', {'session_id': 'x', 'lineage': ['a', None]}),
+        ('odd-nested', {'session_id': 'x', 'lineage': ['a', ['b']]}),
+        ('odd-el-obj', {'session_id': 'x', 'lineage': ['a', {'b': 1}]}),
+        ('odd-float', {'session_id': 'x', 'lineage': ['a', 1.5]}),
+        ('odd-no-owner', {'lineage': ['a', 'b']}),
+        ('odd-owner-null', {'session_id': None, 'lineage': ['a', 'b']}),
+        ('odd-owner-num', {'session_id': 12, 'lineage': ['a', 'b']}),
+        ('odd-owner-bool', {'session_id': True, 'lineage': ['a', 'b']}),
+        ('odd-owner-arr', {'session_id': ['x'], 'lineage': ['a', 'b']}),
+        ('odd-owner-obj', {'session_id': {'x': 1}, 'lineage': ['a', 'b']}),
+    ])
+    for i in range(240):
+        receipts.append((f'plain-{i}', {'session_id': f'p{i}', 'lineage': [f'p{i}'],
+                                        'policy': {'blob': 'x' * 256}}))
+    receipts.append((f'uniあ-{seed}', {'session_id': 'uni', 'lineage': ['s0-0', 's0-1']}))
+    rng.shuffle(receipts)
+    for sid, reason in session_rows.items():
+        conn.execute('INSERT INTO sessions(id, source, started_at) VALUES(?, ?, ?)', (sid, 'cli', 1.0))
+        if reason is not None:
+            conn.execute('UPDATE sessions SET end_reason=? WHERE id=?', (reason, sid))
+    for name, body in receipts:
+        raw = '{not json' if body is None else json.dumps(body)
+        conn.execute('INSERT INTO state_meta(key, value) VALUES(?, ?)', (POLICY_PREFIX + name, raw))
+    conn.execute('INSERT INTO state_meta(key, value) VALUES(?, ?)',
+                 (POLICY_PREFIX + 'odd-null-value', None))
+    conn.execute("INSERT INTO state_meta(key, value) VALUES(?, ?)",
+                 ('gateway.api.binding.v1:b', json.dumps({'lineage': ['ba', 'bb']})))
+    conn.execute("INSERT INTO state_meta(key, value) VALUES(?, ?)",
+                 ('gateway.other.v1:c', json.dumps({'session_id': 'c', 'lineage': ['ca', 'cb']})))
+
+
+def _index_scan_plan(conn):
+    plan = ' | '.join(row[-1] for row in conn.execute(
+        f'EXPLAIN QUERY PLAN SELECT value FROM state_meta WHERE {LOCAL_LINEAGE_LEN_EXPR} > 1'))
+    assert 'USING INDEX idx_state_meta_local_lineage' in plan and 'SCAN' not in plan, plan
+
+
+@pytest.mark.parametrize('seed', [7, 1337, 90210])
+def test_local_lineage_index_matches_the_previous_implementation(tmp_path, seed):
+    database = StoreHolder(tmp_path / 'state.db')
+    try:
+        conn = database._conn
+        _seed_lineage_corpus(conn, seed)
+        conn.commit()
+        # The scan's row order is expression-index order; the plan pin keeps that premise explicit.
+        _index_scan_plan(conn)
+        assert local_lineage_index(conn) == _reference_local_lineage_index(conn)
+    finally:
+        database.close()
+
+
+def test_same_head_receipts_overwrite_in_the_previous_scan_order(tmp_path):
+    database = StoreHolder(tmp_path / 'state.db')
+    try:
+        conn = database._conn
+        # Bulk rows keep the planner on the expression index at this small scale, like the plan test above.
+        conn.executemany(
+            'INSERT INTO state_meta(key, value) VALUES(?, ?)',
+            ((POLICY_PREFIX + f'plain-{i}', json.dumps({'session_id': f'p{i}', 'lineage': [f'p{i}']}))
+             for i in range(240)),
+        )
+        for sid, reason in [('a1', None), ('q1', None), ('g1', 'session_reset'),
+                            ('g2', 'session_reset'), ('b1', 'session_reset')]:
+            conn.execute('INSERT INTO sessions(id, source, started_at) VALUES(?, ?, ?)', (sid, 'cli', 1.0))
+            if reason is not None:
+                conn.execute('UPDATE sessions SET end_reason=? WHERE id=?', (reason, sid))
+        for name, body in [  # longest lineage inserted first: rowid order and (length, rowid) scan order disagree
+            ('head-long', {'session_id': 'ho-long', 'lineage': ['q1', 'g1', 'g2', 'H']}),
+            ('head-mid-b', {'session_id': 'ho-b', 'lineage': ['g1', 'b1', 'H']}),
+            ('head-short', {'session_id': 'ho-short', 'lineage': ['g1', 'H']}),
+            ('head-mid-a', {'session_id': 'ho-a', 'lineage': ['a1', 'g2', 'H']}),
+        ]:
+            conn.execute('INSERT INTO state_meta(key, value) VALUES(?, ?)',
+                         (POLICY_PREFIX + name, json.dumps(body)))
+        conn.commit()
+        _index_scan_plan(conn)
+        expected_superseded, expected_heads = _reference_local_lineage_index(conn)
+        superseded, heads = local_lineage_index(conn)
+        assert heads['H'] == ('ho-long', ['q1', 'g1', 'g2', 'H'])
+        assert heads == expected_heads
+        assert superseded == expected_superseded
+    finally:
+        database.close()
+
+
+def test_local_lineage_index_statement_count_does_not_scale_with_receipts(tmp_path):
+    counts = {}
+    for size in (5, 200):
+        database = StoreHolder(tmp_path / f'state-{size}.db')
+        try:
+            conn = database._conn
+            conn.executemany(
+                'INSERT INTO state_meta(key, value) VALUES(?, ?)',
+                ((POLICY_PREFIX + f'r{i}', json.dumps({'session_id': f'o{i}', 'lineage': [f's{i}a', f's{i}b']}))
+                 for i in range(size)),
+            )
+            conn.commit()
+            statements = []
+            conn.set_trace_callback(statements.append)
+            try:
+                local_lineage_index(conn)
+            finally:
+                conn.set_trace_callback(None)
+            counts[size] = len(statements)
+        finally:
+            database.close()
+    assert counts[5] == counts[200], counts
+    assert counts[5] <= 3, counts
+
+
+def test_local_lineage_index_scans_receipts_through_the_expression_index(tmp_path):
+    """The rewritten projection keeps the indexed receipt seek and batches end_reasons in one statement."""
+    database = StoreHolder(tmp_path / 'state.db')
+    try:
+        conn = database._conn
+        conn.executemany(
+            'INSERT INTO state_meta(key, value) VALUES(?, ?)',
+            ((POLICY_PREFIX + f'plain-{i}', json.dumps({'session_id': f'p{i}', 'lineage': [f'p{i}']}))
+             for i in range(240)),
+        )
+        conn.commit()
+        statements = []
+        conn.set_trace_callback(statements.append)
+        try:
+            local_lineage_index(conn)
+        finally:
+            conn.set_trace_callback(None)
+        assert len(statements) == 2, statements
+        assert 'json_each' in statements[1], statements[1]
+        plan = ' | '.join(row[-1] for row in conn.execute('EXPLAIN QUERY PLAN ' + statements[0]))
+        assert 'USING INDEX idx_state_meta_local_lineage' in plan and 'SCAN state_meta' not in plan, plan
+    finally:
+        database.close()
