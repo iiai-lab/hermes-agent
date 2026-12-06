@@ -100,7 +100,8 @@ def local_lineage_index(conn):
     # Same rows as ``key GLOB POLICY_PREFIX* AND json_valid AND json_array_length(lineage) > 1``,
     # phrased as the indexed expression (idx_state_meta_local_lineage) so it is an index seek,
     # aggregated into ONE row: Python's sqlite3 releases the GIL around every fetched row, so a
-    # busy process paid ~0.12s per receipt row (39 receipts turned a 0.08s projection into 117s).
+    # busy process paid ~0.12s per fetched row (970 rows = 39 receipts + ~931 end_reason rows
+    # took 117s); both statements here are aggregated, so only 2 rows are fetched.
     # The ORDER BY keeps the scan's row order (lineage length, then rowid) inside the aggregate;
     # that order is heads' overwrite order when several receipts name one head.
     (payload,) = conn.execute(
