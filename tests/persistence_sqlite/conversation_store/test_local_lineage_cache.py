@@ -370,6 +370,45 @@ def test_local_lineage_index_statement_count_does_not_scale_with_receipts(tmp_pa
     assert counts[5] <= 3, counts
 
 
+@pytest.mark.parametrize('receipts, ids', [(5, 10), (200, 10), (5, 1000), (200, 1000)])
+def test_local_lineage_index_fetches_a_constant_number_of_rows(tmp_path, receipts, ids):
+    """Rows fetched into Python — not statements or elapsed time — are what stalls the projection
+    behind busy threads, because every fetched row pays one GIL drop around sqlite3_step. The
+    projection must deliver a constant handful of rows whatever the receipt count or lineage size."""
+    database = StoreHolder(tmp_path / 'state.db')
+    try:
+        conn = database._conn
+        conn.executemany(
+            'INSERT INTO sessions(id, source, started_at) VALUES(?, ?, ?)',
+            ((f's{k}', 'cli', 1.0) for k in range(ids)),
+        )
+        conn.execute("UPDATE sessions SET end_reason='session_reset' WHERE id='s0'")
+        conn.executemany(
+            'INSERT INTO state_meta(key, value) VALUES(?, ?)',
+            ((POLICY_PREFIX + f'r{i}', json.dumps({'session_id': f'owner-{i}',
+                                                   'lineage': [f's{k}' for k in range(ids)]}))
+             for i in range(receipts)),
+        )
+        conn.commit()
+        fetched = [0]
+        original = conn.row_factory
+
+        def counting(cursor, row):
+            fetched[0] += 1
+            return original(cursor, row) if original else row
+
+        conn.row_factory = counting
+        try:
+            superseded, heads = local_lineage_index(conn)
+        finally:
+            conn.row_factory = original
+        assert fetched[0] <= 4, (receipts, ids, fetched[0])
+        assert superseded == {'s0'}, superseded
+        assert heads == {'s1': (f'owner-{receipts - 1}', [f's{k}' for k in range(ids)])}, heads
+    finally:
+        database.close()
+
+
 def test_local_lineage_index_scans_receipts_through_the_expression_index(tmp_path):
     """The rewritten projection keeps the indexed receipt seek and batches end_reasons in one statement."""
     database = StoreHolder(tmp_path / 'state.db')
