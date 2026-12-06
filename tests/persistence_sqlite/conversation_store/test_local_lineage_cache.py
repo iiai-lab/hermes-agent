@@ -368,3 +368,28 @@ def test_local_lineage_index_statement_count_does_not_scale_with_receipts(tmp_pa
             database.close()
     assert counts[5] == counts[200], counts
     assert counts[5] <= 3, counts
+
+
+def test_local_lineage_index_scans_receipts_through_the_expression_index(tmp_path):
+    """The rewritten projection keeps the indexed receipt seek and batches end_reasons in one statement."""
+    database = StoreHolder(tmp_path / 'state.db')
+    try:
+        conn = database._conn
+        conn.executemany(
+            'INSERT INTO state_meta(key, value) VALUES(?, ?)',
+            ((POLICY_PREFIX + f'plain-{i}', json.dumps({'session_id': f'p{i}', 'lineage': [f'p{i}']}))
+             for i in range(240)),
+        )
+        conn.commit()
+        statements = []
+        conn.set_trace_callback(statements.append)
+        try:
+            local_lineage_index(conn)
+        finally:
+            conn.set_trace_callback(None)
+        assert len(statements) == 2, statements
+        assert 'json_each' in statements[1], statements[1]
+        plan = ' | '.join(row[-1] for row in conn.execute('EXPLAIN QUERY PLAN ' + statements[0]))
+        assert 'USING INDEX idx_state_meta_local_lineage' in plan and 'SCAN state_meta' not in plan, plan
+    finally:
+        database.close()
