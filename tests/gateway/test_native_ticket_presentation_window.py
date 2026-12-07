@@ -5,11 +5,13 @@ Gateway saturation (thread pools full, the loop oversubscribed) used to consume 
 401 desktop-side. The listener now stamps when it first sees the request, and the TTL governs
 mint -> presentation: a request the listener admitted in time redeems even when the redeem
 itself runs late. This test holds the request behind the stamp past the TTL with the thread
-pool's tokens exhausted, so the ticket path is pinned to neither.
+pool's tokens exhausted, so the ticket path is pinned to neither. The mint, the listener's
+presentation stamp and the redeem all read one shifted ``time.monotonic``, so the test moves
+virtual time past the TTL between the stamp and the redeem and waits on events only — no real
+sub-TTL wall-clock window that a loaded runner could miss (tests/AGENTS.md timing rules).
 """
 import asyncio
 import json
-from pathlib import Path
 import time
 from types import SimpleNamespace
 
@@ -17,7 +19,6 @@ import httpx
 import pytest
 
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
-from tests.waiting import async_wait_until
 
 
 @pytest.mark.asyncio
@@ -44,6 +45,12 @@ async def test_ticket_presented_in_time_redeems_past_expiry_under_saturation(tmp
     web_server.app.state.bound_port = 80
     web_server.app.state.gateway_runner = runner
 
+    real_monotonic = time.monotonic
+    shifted = [0.0]
+    # gateway.runtime_bootstrap and gateway.run_api both read the stdlib ``time`` module, so this
+    # one patch moves the mint's expiry, the listener's presentation stamp and the redeem together.
+    monkeypatch.setattr(time, 'monotonic', lambda: real_monotonic() + shifted[0])
+
     reached, release = asyncio.Event(), asyncio.Event()
 
     async def saturated_chain(scope, receive, send):
@@ -60,17 +67,16 @@ async def test_ticket_presented_in_time_redeems_past_expiry_under_saturation(tmp
         limiter = anyio.to_thread.current_default_thread_limiter()
         saved_tokens = limiter.total_tokens
         limiter.total_tokens = 0  # every threadpool slot is taken: the ticket path needs none
-        monkeypatch.setattr(TicketStore, 'TTL_SECONDS', 0.25)
         ticket = store.mint(profile_id=identity, subject='uid:fixture', purpose='native-http')
-        minted_at = time.monotonic()
         api = GatewayRuntimeAPI(saturated_chain, runner, web_server.app)
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api),
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api), timeout=None,
                                      base_url='http://127.0.0.1') as client:
             request = asyncio.create_task(
                 client.get('/api/config', headers={'X-Hermes-Gateway-Ticket': ticket}))
-            await asyncio.wait_for(reached.wait(), 5)
-            # The chain holds the request past the ticket's TTL before the redeem runs.
-            await async_wait_until(lambda: time.monotonic() - minted_at > 0.30, timeout=5)
+            await asyncio.wait_for(reached.wait(), 10)
+            # The chain held the request a full TTL past expiry before the redeem ran; virtual
+            # time jumped, so no real wall-clock bound is assumed anywhere in between.
+            shifted[0] = 2 * store.TTL_SECONDS
             release.set()
             response = await asyncio.wait_for(request, 10)
         assert response.status_code == 200, (response.status_code, response.text)
