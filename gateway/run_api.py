@@ -20,6 +20,7 @@ import logging
 import os
 import socket
 import sys
+import time
 import types
 from typing import Any
 
@@ -488,6 +489,9 @@ class GatewayRuntimeAPI:
         descriptor = getattr(self.runner, 'session_runtime_descriptor', None)
         if scope['type'] not in {'http', 'websocket'} or descriptor is None:
             return await self.app(scope, receive, send)
+        # A ticket's TTL governs mint -> presentation: stamp when this process first sees the
+        # request, so queueing inside a saturated process cannot expire a ticket presented in time.
+        scope.setdefault('hermes.request_presented_at', time.monotonic())
         draining_socket = (descriptor['state'] in {'ready', 'draining'}
             and (self.runner._draining or descriptor['state'] == 'draining')
             and scope['type'] == 'websocket' and scope['path'] == '/api/ws')
@@ -554,11 +558,15 @@ class GatewayRuntimeAPI:
             return
         operator = True
         try:
-            grant = self.runner.session_ticket_store.redeem(ticket, profile_id=None, purpose='interactive')
+            grant = self.runner.session_ticket_store.redeem(
+                ticket, profile_id=None, purpose='interactive',
+                presented_at=scope.get('hermes.request_presented_at'))
         except PermissionError:
             operator = False
             try:
-                grant = self.runner.session_ticket_store.redeem(ticket, profile_id=None, purpose='worker-adoption')
+                grant = self.runner.session_ticket_store.redeem(
+                    ticket, profile_id=None, purpose='worker-adoption',
+                    presented_at=scope.get('hermes.request_presented_at'))
             except PermissionError:
                 # Browser/OAuth tickets have a separate issuer.
                 if draining_socket:

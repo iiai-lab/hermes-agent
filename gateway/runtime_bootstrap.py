@@ -25,6 +25,11 @@ _SCOPES = frozenset({'profile', 'host'})
 class TicketStore:
     TTL_SECONDS = 30
     MAX_ENTRIES = 1024
+    # A ticket presented within its TTL stays redeemable after it (the saturated chain reaches
+    # the auth seam late), so an expired entry is kept this long past expiry before a mint
+    # sweeps it. The TTL still governs presentation, so retention never extends the live
+    # window; an unredeemed entry ages out at retention or yields capacity to a fresh mint.
+    REDEEM_RETENTION_SECONDS = 300
 
     def __init__(self, instance_id: str, profile_ids: frozenset[str]):
         if not instance_id or not profile_ids:
@@ -44,7 +49,15 @@ class TicketStore:
             raise PermissionError('bootstrap binding rejected')
         with self._lock:
             now = time.monotonic()
-            self._entries = {k: v for k, v in self._entries.items() if v[0] > now}
+            self._entries = {key: entry for key, entry in self._entries.items()
+                             if entry[0] + self.REDEEM_RETENTION_SECONDS > now}
+            if len(self._entries) >= self.MAX_ENTRIES:
+                # Retained expired entries yield capacity to fresh mints (oldest expiry first):
+                # a refusal still means the live tickets alone filled the store.
+                expired = sorted((key for key, (expires, _grant) in self._entries.items()
+                                  if expires <= now), key=lambda key: self._entries[key][0])
+                for key in expired[:len(self._entries) - self.MAX_ENTRIES + 1]:
+                    del self._entries[key]
             if len(self._entries) >= self.MAX_ENTRIES:
                 raise PermissionError('bootstrap capacity exhausted')
             ticket = secrets.token_urlsafe(32)
@@ -55,9 +68,14 @@ class TicketStore:
                  'refuse_restart_wait': bool(refuse_restart_wait)})
             return ticket
 
-    def redeem(self, ticket, *, profile_id, purpose) -> dict:
+    def redeem(self, ticket, *, profile_id, purpose, presented_at=None) -> dict:
         """``profile_id=None`` accepts a ticket minted for ANY served profile; the returned grant's
-        ``profile_id`` then selects the authority. A named profile must match exactly."""
+        ``profile_id`` then selects the authority. A named profile must match exactly.
+
+        ``presented_at``: the monotonic time this process first saw the request carrying the ticket
+        (the listener's ``hermes.request_presented_at`` stamp). The TTL governs mint -> presentation,
+        so a request the listener admitted in time still redeems even when in-process queueing
+        delays the redeem past expiry; without the stamp the verdict stays at redeem time."""
         if not isinstance(ticket, str) or len(ticket) > 256:
             raise PermissionError('invalid bootstrap ticket')
         key = hashlib.sha256(ticket.encode()).hexdigest()
@@ -66,7 +84,7 @@ class TicketStore:
             if entry is None:
                 raise PermissionError('invalid bootstrap ticket')
             expires, grant = entry
-            if expires <= time.monotonic():
+            if expires <= time.monotonic() and (presented_at is None or presented_at > expires):
                 del self._entries[key]
                 raise PermissionError('expired bootstrap ticket')
             served = grant['profile_id'] in self.profile_ids if profile_id is None else grant['profile_id'] == profile_id

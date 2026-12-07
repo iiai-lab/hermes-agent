@@ -285,6 +285,8 @@ The authoritative daemon accepts a **fresh, one-use HTTP grant per request** fro
 its same-user private control socket. Send `session-ticket` with exactly
 `profile_id` (the canonical served primary home), `instance_id` (the ready daemon's
 boot ID), and `purpose: "native-http"`. The returned ticket expires after 30 seconds
+(counted from the mint: a request the listener presented within that window is
+honored even when the redeem itself runs late behind a saturated process)
 and carries only `http:owner`; send it in `X-Hermes-Gateway-Ticket` from the native
 main process. Never place it in a URL, cookie, public descriptor, renderer config,
 or log, and never obtain a dashboard token by scraping the public page.
@@ -569,8 +571,9 @@ Linux, `getpeereid` on macOS): it mints tickets only for its own uid, and none a
 platform reports no peer credentials. On Windows the pipe has a protected DACL that grants only
 the user's SID, refuses remote clients, claims the first instance, and requires the client's token
 SID to equal the gateway's. A ticket is 256 random bits, stored only as a hash, valid for 30
-seconds, single-use, bound to the gateway instance, the profile and the purpose, and revoked when
-the gateway stops. It authenticates `/api/ws` only. The gateway never logs it; a client must not
+seconds after the mint (a dial the listener presented within that window redeems even when the
+redeem runs late), single-use, bound to the gateway instance, the profile and the purpose, and
+revoked when the gateway stops. It authenticates `/api/ws` only. The gateway never logs it; a client must not
 log it, the subprotocol list or the CLI's stdout, or put it in a URL. `resolve-profile` carries no
 credential and answers any peer that can connect, like `identify`. It checks the home against
 the answering gateway's root before it looks inside it: the resolved home must be the gateway's
