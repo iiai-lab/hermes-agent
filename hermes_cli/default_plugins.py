@@ -105,7 +105,8 @@ def _owner_named() -> frozenset[str]:
     belongs to (``dependency_home_root``), never that profile's own config."""
     from hermes_cli.left_core_migration.homes import _layered_config
     from pm.environments import dependency_home_root
-    plugins = _layered_config(Path(dependency_home_root())).get("plugins")
+    config = _layered_config(Path(dependency_home_root()))
+    plugins = config.get("plugins") if isinstance(config, dict) else None  # valid YAML need not be a mapping
     names = plugins.get(_OWNER_KEY) if isinstance(plugins, dict) else None
     if not isinstance(names, list):
         return frozenset()

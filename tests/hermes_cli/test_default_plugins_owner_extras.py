@@ -128,3 +128,10 @@ def test_a_named_plugin_this_os_cannot_run_is_not_installed(default_home, monkey
     _write_list(default_home, "elsewhere-only", "cursor-provider")
 
     assert _names() == ["accent-picker", "cursor-provider"]
+
+
+@pytest.mark.parametrize("text", ["- a\n- b\n", "hello\n", "42\n"])
+def test_a_config_that_is_valid_yaml_but_not_a_mapping_names_nothing(default_home, text):
+    (default_home / "config.yaml").write_text(text, encoding="utf-8")
+
+    assert _names() == ["accent-picker"]
