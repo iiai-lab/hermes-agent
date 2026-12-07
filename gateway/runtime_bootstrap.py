@@ -55,9 +55,14 @@ class TicketStore:
                  'refuse_restart_wait': bool(refuse_restart_wait)})
             return ticket
 
-    def redeem(self, ticket, *, profile_id, purpose) -> dict:
+    def redeem(self, ticket, *, profile_id, purpose, presented_at=None) -> dict:
         """``profile_id=None`` accepts a ticket minted for ANY served profile; the returned grant's
-        ``profile_id`` then selects the authority. A named profile must match exactly."""
+        ``profile_id`` then selects the authority. A named profile must match exactly.
+
+        ``presented_at``: the monotonic time this process first saw the request carrying the ticket
+        (the listener's ``hermes.request_presented_at`` stamp). The TTL governs mint -> presentation,
+        so a request the listener admitted in time still redeems even when in-process queueing
+        delays the redeem past expiry; without the stamp the verdict stays at redeem time."""
         if not isinstance(ticket, str) or len(ticket) > 256:
             raise PermissionError('invalid bootstrap ticket')
         key = hashlib.sha256(ticket.encode()).hexdigest()
@@ -66,7 +71,7 @@ class TicketStore:
             if entry is None:
                 raise PermissionError('invalid bootstrap ticket')
             expires, grant = entry
-            if expires <= time.monotonic():
+            if expires <= time.monotonic() and (presented_at is None or presented_at > expires):
                 del self._entries[key]
                 raise PermissionError('expired bootstrap ticket')
             served = grant['profile_id'] in self.profile_ids if profile_id is None else grant['profile_id'] == profile_id

@@ -78,6 +78,33 @@ def test_ticket_atomic_single_use_profile_purpose_expiry_and_capacity(monkeypatc
         store.mint(profile_id='a', subject='uid:1', purpose='interactive')
 
 
+def test_expired_ticket_is_honored_when_presented_within_ttl(monkeypatch):
+    """The TTL governs mint -> presentation, not mint -> redeem.
+
+    A saturated listener can hold a request it already admitted for tens of seconds before the
+    auth seam redeems its ticket; that queueing is the server's own, so a ticket presented before
+    expiry must still redeem (every /api endpoint answered 401 desktop-side when it did not).
+    Presentation after expiry, or without the presentation stamp, keeps the redeem-time verdict."""
+    from gateway.runtime_bootstrap import TicketStore
+    clock = [0.0]
+    monkeypatch.setattr('gateway.runtime_bootstrap.time.monotonic', lambda: clock[0])
+    store = TicketStore('boot', frozenset({'a'}))
+    ticket = store.mint(profile_id='a', subject='uid:1', purpose='native-http')
+    clock[0] = 29  # the listener admitted the request while the ticket was live...
+    clock[0] = 31  # ...but the saturated chain only reached the redeem after expiry
+    assert store.redeem(ticket, profile_id=None, purpose='native-http', presented_at=29)
+    with pytest.raises(PermissionError):  # honoring consumed it: single use holds
+        store.redeem(ticket, profile_id=None, purpose='native-http', presented_at=29)
+    late = store.mint(profile_id='a', subject='uid:1', purpose='native-http')
+    clock[0] = 62
+    with pytest.raises(PermissionError, match='expired'):
+        store.redeem(late, profile_id=None, purpose='native-http', presented_at=62)
+    unstamped = store.mint(profile_id='a', subject='uid:1', purpose='native-http')
+    clock[0] = 93
+    with pytest.raises(PermissionError, match='expired'):
+        store.redeem(unstamped, profile_id=None, purpose='native-http')
+
+
 @pytest.mark.platforms("linux")
 @pytest.mark.asyncio
 async def test_old_socket_cleanup_cannot_unlink_replacement(tmp_path):
