@@ -63,3 +63,68 @@ def test_a_malformed_value_names_nothing(default_home, value):
         json.dumps({"plugins": {"install_in_every_profile": value}}), encoding="utf-8")
 
     assert _names() == ["accent-picker"]
+
+
+def _write_list(home, *names: str) -> None:
+    import json
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "config.yaml").write_text(
+        json.dumps({"plugins": {"install_in_every_profile": list(names)}}), encoding="utf-8")
+
+
+def test_a_profile_launched_process_reads_only_the_default_homes_list(default_home, monkeypatch):
+    profile = default_home / "profiles" / "bot1"
+    _write_list(default_home, "cursor-provider")
+    _write_list(profile, "claude-subscription-directsdk")  # the profile's own list is not the owner's
+    monkeypatch.setenv("HERMES_HOME", str(profile))
+
+    assert _names() == ["accent-picker", "cursor-provider"]
+
+
+def test_a_scope_bound_profile_reads_its_roots_default_home_not_the_launch_home(default_home, tmp_path, monkeypatch):
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    other_root = tmp_path / "other"
+    profile = other_root / "profiles" / "botx"
+    _write_list(default_home, "other-community")  # the launch home's list must not leak across roots
+    _write_list(other_root, "cursor-provider")
+    _write_list(profile, "claude-subscription-directsdk")
+
+    token = set_hermes_home_override(profile)
+    try:
+        assert _names() == ["accent-picker", "cursor-provider"]
+    finally:
+        reset_hermes_home_override(token)
+
+
+def test_a_broken_config_names_nothing(default_home):
+    (default_home / "config.yaml").write_text("plugins: [unclosed\n  install_in_every_profile: {\n",
+                                              encoding="utf-8")
+
+    assert _names() == ["accent-picker"]
+
+
+def test_a_list_element_that_is_not_a_name_is_ignored(default_home):
+    _write_list(default_home, "cursor-provider", None, 7, {"a": 1}, "  ", " claude-subscription-directsdk ")
+
+    assert _names() == ["accent-picker", "claude-subscription-directsdk", "cursor-provider"]
+
+
+def test_a_name_the_catalog_lacks_installs_nothing(default_home):
+    _write_list(default_home, "no-such-plugin")
+
+    assert _names() == ["accent-picker"]
+
+
+def test_a_named_plugin_this_os_cannot_run_is_not_installed(default_home, monkeypatch):
+    from hermes_platform.host.facts import os_family
+    elsewhere = next(p for p in ("linux", "macos", "windows") if p != os_family())
+    base = plugin_catalog.load_catalog_live()
+    monkeypatch.setattr(plugin_catalog, "load_catalog_live", lambda: [
+        *base,
+        entry_from_mapping({"name": "elsewhere-only", "repo": "https://github.com/example/e", "sha": "c" * 40,
+                            "description": "d", "maintainer": "m", "tier": "community",
+                            "platforms": [elsewhere]}, "elsewhere-only"),
+    ])
+    _write_list(default_home, "elsewhere-only", "cursor-provider")
+
+    assert _names() == ["accent-picker", "cursor-provider"]
