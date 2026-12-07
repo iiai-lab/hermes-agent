@@ -81,6 +81,20 @@ interface ModelOptionsResult {
   providers?: ModelProviderOption[]
 }
 
+/** The name alone is what the user reads; the slug in parentheses is only
+ *  added when another provider shares that name, so the two rows stay
+ *  distinguishable. No name falls back to the slug. The stored value is always
+ *  the slug (set on the SelectItem), never this label. */
+function providerLabel(provider: ModelProviderOption, providers: ModelProviderOption[]): string {
+  if (!provider.name) {
+    return provider.slug
+  }
+
+  const shared = providers.some(other => other !== provider && other.name === provider.name)
+
+  return shared ? `${provider.name} (${provider.slug})` : provider.name
+}
+
 const MODEL_OPTIONS_PARAMS = { include_unconfigured: true, explicit_only: false }
 
 function modelIds(provider: ModelProviderOption | null | undefined): string[] {
@@ -390,7 +404,7 @@ export function ModelPicker({ bot = null, value, onChange, placeholderModel }: M
               <SelectItem value={NONE}>{b.editor.inheritLaunch}</SelectItem>
               {providers.map(p => (
                 <SelectItem key={p.slug} value={p.slug}>
-                  {p.name ? `${p.name} (${p.slug})` : p.slug}
+                  {providerLabel(p, providers)}
                   {p.authenticated === false ? ` — ${b.editor.providerUnauthenticated}` : ''}
                 </SelectItem>
               ))}
