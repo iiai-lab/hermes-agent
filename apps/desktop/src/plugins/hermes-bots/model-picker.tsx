@@ -19,13 +19,13 @@ import {
   useI18n,
   useQuery
 } from '@hermes/plugin-sdk'
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 import { labeled } from './dialog-parts'
 import { useBots } from './i18n'
 import { botRouteKey, requestForBot, resolveBotConnectionRoute } from './routing'
 import { ID } from './shared'
-import type { RosterRow } from './types'
+import type { ProfileRoute, RosterRow } from './types'
 
 // ── model picker (provider/model dropdowns via model.options) ───────────────
 
@@ -36,6 +36,7 @@ import type { RosterRow } from './types'
 // attempt: past the budget the query rejects and ModelPicker falls back to its
 // free-text inputs instead of an eternal GlyphSpinner.
 const MODEL_OPTIONS_SETTLE_MS = 20000
+const DEFAULT_PROFILE = 'default'
 
 function boundedModelOptionsFetch<T>(fetch: Promise<T>, settleMs = MODEL_OPTIONS_SETTLE_MS): Promise<T> {
   // window.setTimeout (not bare setTimeout): bare vm test harnesses expose
@@ -65,9 +66,16 @@ function boundedModelOptionsFetch<T>(fetch: Promise<T>, settleMs = MODEL_OPTIONS
  *  `models` are bare slugs on current gateways and objects on older ones. */
 interface ModelProviderOption {
   aliases?: null | string[]
+  /** False when the answering profile holds no credentials for the provider. */
+  authenticated?: boolean
+  /** Client-side mark: `models` was filled from the default profile's catalog. */
+  borrowed?: boolean
   models?: Array<string | { id?: string; name?: string }>
   name?: string
   slug: string
+  /** `configured-current` = the profile pins this provider but is not signed in to it. */
+  source?: string
+  warning?: string
 }
 interface ModelOptionsResult {
   providers?: ModelProviderOption[]
@@ -79,13 +87,19 @@ function modelIds(provider: ModelProviderOption | null | undefined): string[] {
   return (provider?.models || []).map(m => (typeof m === 'string' ? m : m.id || m.name || '')).filter(Boolean)
 }
 
+/** An unauthenticated row never carries a real catalog: either an empty
+ *  skeleton, or the single model the profile has pinned (`configured-current`). */
+function lacksCatalog(provider: ModelProviderOption): boolean {
+  return !modelIds(provider).length || (provider.authenticated === false && provider.source === 'configured-current')
+}
+
 /**
  * A bot whose profile has no credentials for a plugin provider (Cursor SDK,
- * Claude SDK, ...) gets that provider back from its own gateway as an
- * unconfigured skeleton row with `models: []`: plugin discovery and logins are
- * per profile home. The catalog itself is not per profile, so fill those empty
- * rows from the ambient (default) gateway's row for the same provider. A bot's
- * own non-empty list always wins.
+ * Claude SDK, ...) gets that provider back from its own gateway without a real
+ * catalog: plugin discovery and logins are per profile home. The catalog itself
+ * is not per profile, so fill those rows from the default profile's row for the
+ * same provider. The bot's own ids stay first (a pinned model must remain
+ * selectable); a row that already has a catalog is never touched.
  */
 export function withFallbackModels(
   providers: ModelProviderOption[],
@@ -96,15 +110,34 @@ export function withFallbackModels(
   }
 
   return providers.map(p => {
-    if (modelIds(p).length) {
+    if (!lacksCatalog(p)) {
       return p
     }
 
-    const donor = fallback.find(f => f.slug === p.slug || catalogProviderMatches(f, p.slug))
-    const donated = modelIds(donor)
+    const donated = modelIds(fallback.find(f => catalogProviderMatches(f, p.slug)))
 
-    return donated.length ? { ...p, models: donated } : p
+    return donated.length ? { ...p, borrowed: true, models: [...new Set([...modelIds(p), ...donated])] } : p
   })
+}
+
+/** The default profile on the bot's own (local) connection — the only place a
+ *  bot may borrow a catalog from. A remote connection has its own plugins and
+ *  models, and the default bot has nothing to borrow from itself. */
+function defaultProfileDonor(route: null | ProfileRoute): null | Partial<RosterRow> {
+  if (!route || route.mode !== 'local' || route.targetProfile === DEFAULT_PROFILE) {
+    return null
+  }
+
+  return {
+    name: DEFAULT_PROFILE,
+    route: Object.freeze({
+      connectionId: route.connectionId,
+      mode: 'local',
+      profile: DEFAULT_PROFILE,
+      targetProfile: DEFAULT_PROFILE
+    }),
+    sourceScoped: true
+  }
 }
 
 function useModelOptions(bot: null | RosterRow = null) {
@@ -130,16 +163,17 @@ function useModelOptions(bot: null | RosterRow = null) {
     retry: false
   })
 
-  // Only a bot on its own route can disagree with the ambient gateway; a bot
-  // that already rides the ambient gateway has nothing to borrow from it.
-  const needsFallback = Boolean(route) && (own.data?.providers || []).some(p => p?.slug && !modelIds(p).length)
+  const donor = defaultProfileDonor(route)
+  const needsFallback = Boolean(donor) && (own.data?.providers || []).some(p => p?.slug && lacksCatalog(p))
 
-  // Same key as the ambient read of a route-less bot, so the two share a cache entry.
-  const ambient = useQuery<ModelOptionsResult>({
-    queryKey: [ID, 'model-options', 'active'],
+  // The donor's key is the default bot's own picker key, so the two share one cache entry.
+  const donorRoute = resolveBotConnectionRoute(donor).route
+
+  const fallback = useQuery<ModelOptionsResult>({
+    queryKey: [ID, 'model-options', donorRoute ? botRouteKey(donorRoute) : 'no-donor'],
     queryFn: () =>
       boundedModelOptionsFetch(
-        requestForBot(null, 'model.options', MODEL_OPTIONS_PARAMS) as Promise<ModelOptionsResult>
+        requestForBot(donor, 'model.options', MODEL_OPTIONS_PARAMS) as Promise<ModelOptionsResult>
       ),
     enabled: needsFallback,
     staleTime: 120000,
@@ -147,9 +181,23 @@ function useModelOptions(bot: null | RosterRow = null) {
   })
 
   const providers = own.data?.providers
-  const data = providers ? { ...own.data, providers: withFallbackModels(providers, ambient.data?.providers) } : own.data
+  const data = providers
+    ? { ...own.data, providers: withFallbackModels(providers, fallback.data?.providers) }
+    : own.data
 
-  return { data, error: own.error, isLoading: own.isLoading }
+  return { data, error: own.error, fallbackPending: needsFallback && fallback.isLoading, isLoading: own.isLoading }
+}
+
+/** One line under the pickers for a provider this bot is not signed in to: says
+ *  the list is the default profile's (when it is) and passes on the gateway's
+ *  own hint (`warning`, e.g. which key or login is missing) when it sent one. */
+function providerNote(
+  editor: { borrowedCatalogNote: string; providerUnauthenticatedNote: string },
+  provider: ModelProviderOption
+): string {
+  const lead = provider.borrowed ? editor.borrowedCatalogNote : editor.providerUnauthenticatedNote
+
+  return [lead, provider.warning].filter(Boolean).join(' ')
 }
 
 /**
@@ -175,7 +223,7 @@ interface ModelPickerProps {
 export function ModelPicker({ bot = null, value, onChange, placeholderModel }: ModelPickerProps) {
   const b = useBots()
   const { t } = useI18n()
-  const { data, isLoading, error } = useModelOptions(bot)
+  const { data, isLoading, error, fallbackPending } = useModelOptions(bot)
 
   // Hooks are ALWAYS declared up front, before any conditional return.
   // Declaring them after a return trips React error #310.
@@ -196,6 +244,27 @@ export function ModelPicker({ bot = null, value, onChange, placeholderModel }: M
   // one it does not know still gets the free-text form.
   const [manualEntry, setManualEntry] = useState<boolean | null>(null)
   const useFreeText = manualEntry ?? !isKnown
+
+  const activeProvider = providers.find(p => catalogProviderMatches(p, value.provider)) || null
+  const models = modelIds(activeProvider)
+
+  // A provider switched to while its borrowed catalog is still in flight has
+  // no first model to pick yet. The field shows "loading" meanwhile; once the
+  // catalog lands, state takes the first model — what the dropdown shows is
+  // what a save sends.
+  const pendingFirstModel = useRef<null | string>(null)
+
+  useEffect(() => {
+    if (pendingFirstModel.current === null || pendingFirstModel.current !== value.provider || fallbackPending) {
+      return
+    }
+
+    pendingFirstModel.current = null
+
+    if (!value.model && models[0]) {
+      onChange({ model: models[0] })
+    }
+  }, [fallbackPending, models, onChange, value.model, value.provider])
 
   if (isLoading) {
     return (
@@ -278,85 +347,93 @@ export function ModelPicker({ bot = null, value, onChange, placeholderModel }: M
     )
   }
 
-  const activeProvider = providers.find(p => catalogProviderMatches(p, value.provider)) || null
-
-  const models = modelIds(activeProvider)
+  const waitingForCatalog = Boolean(activeProvider && fallbackPending && lacksCatalog(activeProvider))
+  // A pinned model the catalog does not list (a hand-typed id) must stay visible.
+  const shownModels = value.model && !models.includes(value.model) ? [value.model, ...models] : models
+  const unauthenticatedNote = activeProvider?.authenticated === false ? providerNote(b.editor, activeProvider) : ''
 
   return (
-    <div className="grid grid-cols-[1fr_1.4fr] gap-2.5">
-      {labeled(
-        t.settings.model.provider,
-        <Select
-          onValueChange={v => {
-            if (v === NONE) {
-              onChange({
-                provider: '',
-                model: ''
-              })
-            } else if (v === CUSTOM) {
-              setManualEntry(true)
-            } else {
-              const prov = providers.find(p => p.slug === v)
-              const provModels = modelIds(prov)
-              const first = provModels[0] || ''
-              onChange({
-                provider: v,
-                model: prov && provModels.includes(value.model) ? value.model : first
-              })
-            }
-          }}
-          value={activeProvider?.slug || value.provider || NONE}
-        >
-          <SelectTrigger className="h-8 rounded-md">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value={NONE}>{b.editor.inheritLaunch}</SelectItem>
-            {providers.map(p => (
-              <SelectItem key={p.slug} value={p.slug}>
-                {p.name ? `${p.name} (${p.slug})` : p.slug}
-              </SelectItem>
-            ))}
-            <SelectItem value={CUSTOM}>{b.editor.enterManually}</SelectItem>
-          </SelectContent>
-        </Select>
-      )}
-      {labeled(
-        t.settings.model.model,
-        activeProvider && models.length > 0 ? (
+    <div className="flex flex-col gap-1.5">
+      <div className="grid grid-cols-[1fr_1.4fr] gap-2.5">
+        {labeled(
+          t.settings.model.provider,
           <Select
-            onValueChange={v =>
-              onChange({
-                model: v
-              })
-            }
-            value={value.model || (models[0] ?? '')}
+            onValueChange={v => {
+              if (v === NONE) {
+                onChange({
+                  provider: '',
+                  model: ''
+                })
+              } else if (v === CUSTOM) {
+                setManualEntry(true)
+              } else {
+                const prov = providers.find(p => p.slug === v)
+                const provModels = modelIds(prov)
+                const first = provModels[0] || ''
+                pendingFirstModel.current = !first && prov && fallbackPending && lacksCatalog(prov) ? v : null
+                onChange({
+                  provider: v,
+                  model: prov && provModels.includes(value.model) ? value.model : first
+                })
+              }
+            }}
+            value={activeProvider?.slug || value.provider || NONE}
           >
             <SelectTrigger className="h-8 rounded-md">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              {models.map(m => (
-                <SelectItem key={m} value={m}>
-                  {m}
+              <SelectItem value={NONE}>{b.editor.inheritLaunch}</SelectItem>
+              {providers.map(p => (
+                <SelectItem key={p.slug} value={p.slug}>
+                  {p.name ? `${p.name} (${p.slug})` : p.slug}
+                  {p.authenticated === false ? ` — ${b.editor.providerUnauthenticated}` : ''}
                 </SelectItem>
               ))}
+              <SelectItem value={CUSTOM}>{b.editor.enterManually}</SelectItem>
             </SelectContent>
           </Select>
-        ) : (
-          <Input
-            onChange={event =>
-              onChange({
-                model: event.target.value
-              })
-            }
-            placeholder={
-              placeholderModel === undefined ? b.editor.gatewayDefault : placeholderModel || b.editor.modelNameExample
-            }
-            value={value.model}
-          />
-        )
-      )}
+        )}
+        {labeled(
+          t.settings.model.model,
+          waitingForCatalog ? (
+            <Input disabled placeholder={b.editor.modelLoading} value="" />
+          ) : activeProvider && models.length > 0 ? (
+            <Select
+              onValueChange={v =>
+                onChange({
+                  model: v
+                })
+              }
+              value={value.model || (shownModels[0] ?? '')}
+            >
+              <SelectTrigger className="h-8 rounded-md">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {shownModels.map(m => (
+                  <SelectItem key={m} value={m}>
+                    {m}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          ) : (
+            <Input
+              onChange={event =>
+                onChange({
+                  model: event.target.value
+                })
+              }
+              placeholder={
+                placeholderModel === undefined ? b.editor.gatewayDefault : placeholderModel || b.editor.modelNameExample
+              }
+              value={value.model}
+            />
+          )
+        )}
+      </div>
+      {unauthenticatedNote ? <p className="text-xs text-(--ui-text-tertiary)">{unauthenticatedNote}</p> : null}
     </div>
   )
 }

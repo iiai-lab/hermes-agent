@@ -21,7 +21,7 @@
 import type * as HermesSdk from '@hermes/plugin-sdk'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
-import type { ReactNode } from 'react'
+import { type ReactNode, useState } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { translateBots } from './i18n-test-helper'
@@ -32,12 +32,14 @@ const { hostMock } = vi.hoisted(() => ({
   hostMock: {
     request: vi.fn(),
     requestProfile: vi.fn(),
-    state: { connectionId: { get: () => 'local' }, gateway: { get: () => 'open' }, profile: { get: () => 'default' } }
+    state: { connectionId: { get: () => 'local' }, gateway: { get: () => 'open' }, profile: { get: (): string => 'default' } }
   }
 }))
 
 vi.mock('@hermes/plugin-sdk', async () => {
   const { useQuery } = await import('@tanstack/react-query')
+  const { createContext, useContext } = await import('react')
+  const PickContext = createContext<(value: string) => void>(() => undefined)
   const { catalogProviderMatches, useI18n } = await vi.importActual<typeof HermesSdk>('@hermes/plugin-sdk')
 
   return {
@@ -46,9 +48,17 @@ vi.mock('@hermes/plugin-sdk', async () => {
     GlyphSpinner: () => <span data-testid="spinner" />,
     host: hostMock,
     Input: (props: React.ComponentProps<'input'>) => <input {...props} />,
-    Select: ({ children }: { children: ReactNode }) => <div>{children}</div>,
+    Select: ({ children, onValueChange }: { children: ReactNode; onValueChange?: (value: string) => void }) => (
+      <PickContext.Provider value={onValueChange ?? (() => undefined)}>
+        <div>{children}</div>
+      </PickContext.Provider>
+    ),
     SelectContent: ({ children }: { children: ReactNode }) => <div>{children}</div>,
-    SelectItem: ({ children }: { children: ReactNode }) => <div>{children}</div>,
+    SelectItem: function SelectItem({ children, value }: { children: ReactNode; value: string }) {
+      const pick = useContext(PickContext)
+
+      return <div onClick={() => pick(value)}>{children}</div>
+    },
     SelectTrigger: ({ children }: { children: ReactNode }) => <div>{children}</div>,
     SelectValue: () => null,
     useI18n,
@@ -231,66 +241,299 @@ describe('a saved custom provider', () => {
 
 /**
  * A non-default bot's gateway reports a plugin provider (Cursor SDK, Claude
- * SDK) as an unconfigured skeleton — `models: []` — because plugin discovery
- * and credentials are per profile home. The default gateway lists the same
- * provider with its real catalog. The profile editor must still offer those
- * models as a dropdown, not a free-text box.
+ * SDK) without a real catalog — an unconfigured skeleton (`models: []`) or, once
+ * the profile pins it, only the saved model — because plugin discovery and
+ * logins are per profile home. The DEFAULT profile of the same connection lists
+ * the provider with its real catalog. The profile editor must still offer those
+ * models as a dropdown, say plainly that the bot is not signed in, and never
+ * leave the model field showing something other than what a save would send.
  */
-describe('a provider the bot’s own gateway lists without models', () => {
-  const botRow = (slug: string, name: string, models: string[] = []) => ({
-    authenticated: false,
-    models,
-    name,
-    slug
-  })
+const localRoute = (profile: string) => ({ connectionId: 'local', mode: 'local', profile, targetProfile: profile })
 
+const localBot = (name: string) =>
+  ({
+    connectionId: 'local',
+    connectionKind: 'local',
+    name,
+    route: localRoute(name),
+    sourceScoped: true,
+    targetProfile: name
+  }) as RosterRow
+
+const manga = localBot('manga-name-director')
+// The real default bot ("haru") also carries a route, pointing at itself.
+const haru = localBot('default')
+
+const skeleton = (slug: string, name: string, extra: Record<string, unknown> = {}) => ({
+  authenticated: false,
+  models: [],
+  name,
+  slug,
+  source: 'canonical',
+  ...extra
+})
+
+const catalog = (slug: string, name: string, models: string[]) => ({ authenticated: true, models, name, slug })
+
+/** Answers each profile route from its own inventory. */
+function serve(inventories: { default?: unknown; own?: unknown }) {
+  hostMock.requestProfile.mockImplementation(async (route: { profile: string }) =>
+    route.profile === 'default' ? inventories.default : inventories.own
+  )
+}
+
+const routesAsked = () => hostMock.requestProfile.mock.calls.map(([route]) => (route as { profile: string }).profile)
+
+const inputs = (container: HTMLElement) => [...container.querySelectorAll('input')]
+
+/** Controlled host for the picker: what the dialog keeps in state, plus a dump of it. */
+function Harness({ bot, initial }: { bot: null | RosterRow; initial: { model: string; provider: string } }) {
+  const [value, setValue] = useState(initial)
+
+  return (
+    <>
+      <ModelPicker bot={bot} onChange={patch => setValue(prev => ({ ...prev, ...patch }))} value={value} />
+      <output data-testid="state">{JSON.stringify(value)}</output>
+    </>
+  )
+}
+
+const stateOf = () => JSON.parse(screen.getByTestId('state').textContent || '{}') as { model: string; provider: string }
+
+function mountHarness(bot: null | RosterRow, initial = { model: '', provider: '' }) {
+  const wrapper = ({ children }: { children: ReactNode }) => (
+    <QueryClientProvider client={client}>{children}</QueryClientProvider>
+  )
+
+  return render(<Harness bot={bot} initial={initial} />, { wrapper })
+}
+
+describe('a provider the bot’s own gateway lists without a catalog', () => {
   it.each([
     ['cursor', 'Cursor SDK', ['auto', 'composer-2.5']],
     [
       'claude-subscription-directsdk-experimental',
       'Claude Subscription DirectSDK (Experimental)',
-      ['claude-sonnet-5-5[1m]']
+      ['claude-sonnet-5-5[1m]', 'claude-haiku-5-5[1m]']
     ]
-  ])('offers the default gateway’s %s catalog as a dropdown', async (slug, name, catalog) => {
-    hostMock.requestProfile.mockResolvedValue({ providers: [botRow(slug, name)] })
-    hostMock.request.mockResolvedValue({ providers: [{ authenticated: true, models: catalog, name, slug }] })
+  ])('offers the default profile’s %s catalog as a dropdown', async (slug, name, models) => {
+    serve({ default: { providers: [catalog(slug, name, models)] }, own: { providers: [skeleton(slug, name)] } })
 
-    const { container } = mountWithSelection(remoteBot, { model: '', provider: slug })
+    const { container } = mountWithSelection(manga, { model: '', provider: slug })
 
-    await waitFor(() => expect(screen.getByText(catalog[0])).toBeTruthy())
-    expect(hostMock.request).toHaveBeenCalledWith('model.options', { explicit_only: false, include_unconfigured: true })
+    await waitFor(() => expect(screen.getByText(models[0])).toBeTruthy())
+    expect(screen.getByText(models[1])).toBeTruthy()
     // The model field is the dropdown, so the free-text model box is gone.
-    expect(container.querySelectorAll('input')).toHaveLength(0)
-  })
-
-  it('keeps the bot’s own catalog when it has one, and never asks the default gateway', async () => {
-    hostMock.requestProfile.mockResolvedValue({ providers: [botRow('prov', 'Prov', ['bot-model'])] })
-    hostMock.request.mockResolvedValue({ providers: [{ models: ['default-model'], slug: 'prov' }] })
-
-    mountWithSelection(remoteBot, { model: 'bot-model', provider: 'prov' })
-
-    await waitFor(() => expect(screen.getByText('bot-model')).toBeTruthy())
-    expect(screen.queryByText('default-model')).toBeNull()
+    expect(inputs(container)).toHaveLength(0)
+    // Borrowed from the default PROFILE of the bot's own connection, never the window's ambient gateway.
+    expect(routesAsked().sort()).toEqual(['default', 'manga-name-director'])
+    expect(hostMock.requestProfile).toHaveBeenCalledWith(localRoute('default'), 'model.options', {
+      explicit_only: false,
+      include_unconfigured: true
+    })
     expect(hostMock.request).not.toHaveBeenCalled()
   })
 
-  it('falls back to the free-text model box when the default gateway cannot answer either', async () => {
-    hostMock.requestProfile.mockResolvedValue({ providers: [botRow('cursor', 'Cursor SDK')] })
-    hostMock.request.mockRejectedValue(new Error('gateway down'))
+  it('keeps the bot’s own catalog where it has one, even while another row is borrowed', async () => {
+    serve({
+      default: { providers: [catalog('prov', 'Prov', ['default-model']), catalog('cursor', 'Cursor SDK', ['auto'])] },
+      own: { providers: [catalog('prov', 'Prov', ['bot-model']), skeleton('cursor', 'Cursor SDK')] }
+    })
+
+    mountWithSelection(manga, { model: 'bot-model', provider: 'prov' })
+
+    await waitFor(() => expect(screen.getByText('bot-model')).toBeTruthy())
+    // The borrowed read really fired (a skeleton row exists) …
+    await waitFor(() => expect(routesAsked()).toContain('default'))
+    // … and still did not overwrite the row that had its own list.
+    expect(screen.queryByText('default-model')).toBeNull()
+  })
+
+  it('does not ask anyone when every row already has its own catalog', async () => {
+    serve({ default: { providers: [] }, own: { providers: [catalog('prov', 'Prov', ['bot-model'])] } })
+
+    mountWithSelection(manga, { model: 'bot-model', provider: 'prov' })
+
+    await waitFor(() => expect(screen.getByText('bot-model')).toBeTruthy())
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(routesAsked()).toEqual(['manga-name-director'])
+  })
+
+  it('completes a pinned-but-unauthenticated provider (configured-current) with the default catalog', async () => {
+    serve({
+      default: { providers: [catalog('cursor', 'Cursor SDK', ['auto', 'composer-2.5'])] },
+      own: {
+        providers: [
+          skeleton('cursor', 'Cursor SDK', { models: ['old-pinned-model'], source: 'configured-current' })
+        ]
+      }
+    })
+
+    mountWithSelection(manga, { model: 'old-pinned-model', provider: 'cursor' })
+
+    await waitFor(() => expect(screen.getByText('composer-2.5')).toBeTruthy())
+    // The saved model stays selectable (the Select would render blank without it) and is not duplicated.
+    expect(screen.getAllByText('old-pinned-model')).toHaveLength(1)
+    expect(screen.getByText('auto')).toBeTruthy()
+  })
+
+  it('keeps a saved model the catalog does not list visible', async () => {
+    serve({ own: { providers: [catalog('prov', 'Prov', ['m1'])] } })
+
+    mountWithSelection(manga, { model: 'hand-typed-id', provider: 'prov' })
+
+    await waitFor(() => expect(screen.getByText('hand-typed-id')).toBeTruthy())
+    expect(screen.getByText('m1')).toBeTruthy()
+  })
+
+  it('falls back to the free-text model box when the default profile cannot answer either', async () => {
+    hostMock.requestProfile.mockImplementation(async (route: { profile: string }) => {
+      if (route.profile === 'default') {
+        throw new Error('gateway down')
+      }
+
+      return { providers: [skeleton('cursor', 'Cursor SDK')] }
+    })
+
+    const { container } = mountWithSelection(manga, { model: '', provider: 'cursor' })
+
+    await waitFor(() => expect(routesAsked()).toContain('default'))
+    await waitFor(() => expect(inputs(container)).toHaveLength(1))
+    expect(inputs(container)[0].disabled).toBe(false)
+  })
+
+  it('settles out of "loading models" after the 20s budget when the default profile never answers', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    hostMock.requestProfile.mockImplementation((route: { profile: string }) =>
+      route.profile === 'default'
+        ? new Promise(() => undefined)
+        : Promise.resolve({ providers: [skeleton('cursor', 'Cursor SDK')] })
+    )
+
+    const { container } = mountWithSelection(manga, { model: '', provider: 'cursor' })
+
+    await waitFor(() => expect(inputs(container)[0]?.placeholder).toBe('Loading models…'))
+    expect(inputs(container)[0].disabled).toBe(true)
+
+    await vi.advanceTimersByTimeAsync(30_000)
+    await waitFor(() => expect(inputs(container)[0]?.placeholder).not.toBe('Loading models…'))
+    expect(inputs(container)[0].disabled).toBe(false)
+  })
+})
+
+describe('who a bot may borrow a catalog from', () => {
+  it('never mixes this machine’s catalog into a remote bot', async () => {
+    hostMock.requestProfile.mockResolvedValue({ providers: [skeleton('cursor', 'Cursor SDK')] })
+    hostMock.request.mockResolvedValue({ providers: [catalog('cursor', 'Cursor SDK', ['auto'])] })
 
     const { container } = mountWithSelection(remoteBot, { model: '', provider: 'cursor' })
 
-    await waitFor(() => expect(hostMock.request).toHaveBeenCalled())
-    await waitFor(() => expect(container.querySelectorAll('input')).toHaveLength(1))
+    await waitFor(() => expect(inputs(container)).toHaveLength(1))
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(hostMock.requestProfile).toHaveBeenCalledTimes(1)
+    expect(hostMock.request).not.toHaveBeenCalled()
+    expect(screen.queryByText('auto')).toBeNull()
+  })
+
+  it('reads the default profile even when the window’s active profile is another one', async () => {
+    hostMock.state.profile = { get: () => 'someone-else' }
+    serve({
+      default: { providers: [catalog('cursor', 'Cursor SDK', ['auto'])] },
+      own: { providers: [skeleton('cursor', 'Cursor SDK')] }
+    })
+
+    mountWithSelection(manga, { model: '', provider: 'cursor' })
+
+    await waitFor(() => expect(screen.getByText('auto')).toBeTruthy())
+    expect(routesAsked()).toContain('default')
+    expect(hostMock.request).not.toHaveBeenCalled()
+    hostMock.state.profile = { get: () => 'default' }
+  })
+
+  it('does not read the default profile twice for the default bot itself', async () => {
+    serve({ own: { providers: [skeleton('cursor', 'Cursor SDK')] } })
+
+    mountWithSelection(haru, { model: '', provider: 'cursor' })
+
+    await waitFor(() => expect(hostMock.requestProfile).toHaveBeenCalledTimes(1))
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(routesAsked()).toEqual(['default'])
+    expect(hostMock.request).not.toHaveBeenCalled()
   })
 
   it('does not double-read the ambient gateway for a bot that already rides it', async () => {
-    hostMock.request.mockResolvedValue({ providers: [botRow('cursor', 'Cursor SDK')] })
+    hostMock.request.mockResolvedValue({ providers: [skeleton('cursor', 'Cursor SDK')] })
 
     mountWithSelection({ name: 'default' } as RosterRow, { model: '', provider: 'cursor' })
 
     await waitFor(() => expect(hostMock.request).toHaveBeenCalledTimes(1))
     await new Promise(resolve => setTimeout(resolve, 50))
     expect(hostMock.request).toHaveBeenCalledTimes(1)
+    expect(hostMock.requestProfile).not.toHaveBeenCalled()
+  })
+})
+
+describe('switching provider keeps the model field and the saved state in step', () => {
+  const inventories = {
+    default: { providers: [catalog('cursor', 'Cursor SDK', ['auto', 'composer-2.5'])] },
+    own: { providers: [skeleton('cursor', 'Cursor SDK')] }
+  }
+
+  it('selects the first borrowed model in state, not just on screen', async () => {
+    serve(inventories)
+    mountHarness(manga)
+
+    await waitFor(() => expect(routesAsked()).toContain('default'))
+    fireEvent.click(await screen.findByText(/Cursor SDK \(cursor\)/))
+
+    await waitFor(() => expect(stateOf()).toEqual({ model: 'auto', provider: 'cursor' }))
+  })
+
+  it('shows "loading" while the borrowed catalog is in flight, then puts the first model into state', async () => {
+    let resolveDefault!: (value: unknown) => void
+    hostMock.requestProfile.mockImplementation((route: { profile: string }) =>
+      route.profile === 'default'
+        ? new Promise(resolve => {
+            resolveDefault = resolve
+          })
+        : Promise.resolve(inventories.own)
+    )
+
+    const { container } = mountHarness(manga)
+
+    fireEvent.click(await screen.findByText(/Cursor SDK \(cursor\)/))
+
+    // Nothing to pick yet: the field says so instead of pretending, and state is still empty.
+    await waitFor(() => expect(inputs(container)[0]?.placeholder).toBe('Loading models…'))
+    expect(stateOf()).toEqual({ model: '', provider: 'cursor' })
+
+    resolveDefault(inventories.default)
+
+    await waitFor(() => expect(stateOf()).toEqual({ model: 'auto', provider: 'cursor' }))
+    expect(screen.getByText('composer-2.5')).toBeTruthy()
+  })
+})
+
+describe('telling the user the bot is not signed in', () => {
+  it('marks unauthenticated providers and explains a borrowed list, passing on the gateway’s warning', async () => {
+    serve({
+      default: { providers: [catalog('cursor', 'Cursor SDK', ['auto'])] },
+      own: { providers: [skeleton('cursor', 'Cursor SDK', { warning: 'Set CURSOR_API_KEY to sign in.' })] }
+    })
+
+    mountWithSelection(manga, { model: 'auto', provider: 'cursor' })
+
+    await waitFor(() => expect(screen.getByText(/borrowed from the default profile/)).toBeTruthy())
+    expect(screen.getByText(/Set CURSOR_API_KEY to sign in\./)).toBeTruthy()
+    expect(screen.getByText(/Cursor SDK \(cursor\) — not signed in on this bot/)).toBeTruthy()
+  })
+
+  it('stays quiet for a provider the bot is signed in to', async () => {
+    serve({ own: { providers: [catalog('prov', 'Prov', ['m1'])] } })
+
+    mountWithSelection(manga, { model: 'm1', provider: 'prov' })
+
+    await waitFor(() => expect(screen.getByText('m1')).toBeTruthy())
+    expect(screen.queryByText(/not signed in/)).toBeNull()
   })
 })
