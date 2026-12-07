@@ -28,7 +28,7 @@ import { labeled } from './dialog-parts'
 import { editedLook, type EditProfileLook } from './edit-profile-look'
 import { useBots } from './i18n'
 import { displayName } from './labels'
-import { AdvancedProfileConfig, applyAdvancedConfig, emptyAdvancedState } from './profile-config'
+import { AdvancedProfileConfig, applyAdvancedConfig, emptyAdvancedState, failedSectionsMessage } from './profile-config'
 import { botRosterMeta, requestForBot } from './routing'
 import type { AvatarAppearance, RosterRow } from './types'
 
@@ -161,7 +161,7 @@ export function EditProfileDialog({ bot, open, onClose }: EditProfileDialogProps
           advancedFailed = true
           host.notify({
             kind: 'error',
-            message: b.editor.sectionsFailed(failed.map(([k]) => k).join(', '))
+            message: failedSectionsMessage(failed.map(([k]) => k))
           })
         }
       } catch (err) {

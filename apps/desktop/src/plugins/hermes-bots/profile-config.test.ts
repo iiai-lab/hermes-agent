@@ -21,7 +21,7 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { applyAdvancedConfig, emptyAdvancedState } from './profile-config'
+import { applyAdvancedConfig, emptyAdvancedState, failedSectionsMessage } from './profile-config'
 import type { RosterRow } from './types'
 
 type AdvancedConfigState = ReturnType<typeof emptyAdvancedState>
@@ -228,5 +228,19 @@ describe('a guarded model switch (#95293)', () => {
     expect(routed).toHaveLength(1)
     expect(confirmMock).not.toHaveBeenCalled()
     expect(result).toMatchObject({ applied: { model: true }, ok: true })
+  })
+})
+
+describe('the toast for sections that did not apply', () => {
+  it('names an unapplied model as a likely sign-in problem on this bot', () => {
+    const message = failedSectionsMessage(['soul', 'model'])
+
+    expect(message).toBe(
+      'Some sections failed: soul, model. The model could not be saved (the provider may not be signed in on this bot).'
+    )
+  })
+
+  it('stays the plain section list when the model was not the failure', () => {
+    expect(failedSectionsMessage(['soul'])).toBe('Some sections failed: soul')
   })
 })

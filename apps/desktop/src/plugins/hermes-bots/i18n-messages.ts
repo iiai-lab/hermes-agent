@@ -31,6 +31,12 @@ export type BotsMessages = {
     gatewayDefault: string
     modelNameExample: string
     modelSwitchFailed: string
+    modelLoading: string
+    providerUnauthenticated: string
+    providerUnauthenticatedNote: string
+    borrowedCatalogNote: string
+    modelSaveFailedHint: string
+    sentenceBreak: string
     newDescription: string
     name: string
     title: string

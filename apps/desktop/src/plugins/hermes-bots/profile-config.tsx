@@ -482,6 +482,16 @@ interface ProfileConfigureResult {
   confirm_required?: boolean
 }
 
+/** Toast text for sections `profiles.configure` reported as not applied. A model
+ *  that did not apply almost always means the bot is not signed in to the chosen
+ *  provider (the gateway validates it in the bot's own profile), so say so. */
+export function failedSectionsMessage(failedSections: string[]): string {
+  const { modelSaveFailedHint, sectionsFailed, sentenceBreak } = botsText().editor
+  const message = sectionsFailed(failedSections.join(', '))
+
+  return failedSections.includes('model') ? `${message}${sentenceBreak}${modelSaveFailedHint}` : message
+}
+
 /** Persist only the dirty sections of the advanced editor. */
 export async function applyAdvancedConfig(bot: RosterRow, state: AdvancedConfigState) {
   const payload: ProfileConfigurePayload = {
