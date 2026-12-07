@@ -73,6 +73,40 @@ interface ModelOptionsResult {
   providers?: ModelProviderOption[]
 }
 
+const MODEL_OPTIONS_PARAMS = { include_unconfigured: true, explicit_only: false }
+
+function modelIds(provider: ModelProviderOption | null | undefined): string[] {
+  return (provider?.models || []).map(m => (typeof m === 'string' ? m : m.id || m.name || '')).filter(Boolean)
+}
+
+/**
+ * A bot whose profile has no credentials for a plugin provider (Cursor SDK,
+ * Claude SDK, ...) gets that provider back from its own gateway as an
+ * unconfigured skeleton row with `models: []`: plugin discovery and logins are
+ * per profile home. The catalog itself is not per profile, so fill those empty
+ * rows from the ambient (default) gateway's row for the same provider. A bot's
+ * own non-empty list always wins.
+ */
+export function withFallbackModels(
+  providers: ModelProviderOption[],
+  fallback: ModelProviderOption[] | undefined
+): ModelProviderOption[] {
+  if (!fallback?.length) {
+    return providers
+  }
+
+  return providers.map(p => {
+    if (modelIds(p).length) {
+      return p
+    }
+
+    const donor = fallback.find(f => f.slug === p.slug || catalogProviderMatches(f, p.slug))
+    const donated = modelIds(donor)
+
+    return donated.length ? { ...p, models: donated } : p
+  })
+}
+
 function useModelOptions(bot: null | RosterRow = null) {
   // Hook body runs during render: an orphaned row must paint the picker
   // disabled/erroring, not throw into the pane's error boundary.
@@ -80,7 +114,7 @@ function useModelOptions(bot: null | RosterRow = null) {
   const route = resolved?.status === 'resolved' ? resolved.route : null
   const orphaned = resolved?.status === 'owner_removed'
 
-  return useQuery<ModelOptionsResult>({
+  const own = useQuery<ModelOptionsResult>({
     queryKey: [ID, 'model-options', route ? botRouteKey(route) : 'active'],
     // No forced `refresh`: forcing a network read on EVERY mount bypassed the
     // staleTime cache, so each Bots view remount (tab re-front, dialog reopen,
@@ -89,15 +123,33 @@ function useModelOptions(bot: null | RosterRow = null) {
     // still refreshes per staleTime like every other surface's catalog.
     queryFn: () =>
       boundedModelOptionsFetch(
-        requestForBot(bot, 'model.options', {
-          include_unconfigured: true,
-          explicit_only: false
-        }) as Promise<ModelOptionsResult>
+        requestForBot(bot, 'model.options', MODEL_OPTIONS_PARAMS) as Promise<ModelOptionsResult>
       ),
     enabled: !orphaned,
     staleTime: 120000,
     retry: false
   })
+
+  // Only a bot on its own route can disagree with the ambient gateway; a bot
+  // that already rides the ambient gateway has nothing to borrow from it.
+  const needsFallback = Boolean(route) && (own.data?.providers || []).some(p => p?.slug && !modelIds(p).length)
+
+  // Same key as the ambient read of a route-less bot, so the two share a cache entry.
+  const ambient = useQuery<ModelOptionsResult>({
+    queryKey: [ID, 'model-options', 'active'],
+    queryFn: () =>
+      boundedModelOptionsFetch(
+        requestForBot(null, 'model.options', MODEL_OPTIONS_PARAMS) as Promise<ModelOptionsResult>
+      ),
+    enabled: needsFallback,
+    staleTime: 120000,
+    retry: false
+  })
+
+  const providers = own.data?.providers
+  const data = providers ? { ...own.data, providers: withFallbackModels(providers, ambient.data?.providers) } : own.data
+
+  return { data, error: own.error, isLoading: own.isLoading }
 }
 
 /**
@@ -228,9 +280,7 @@ export function ModelPicker({ bot = null, value, onChange, placeholderModel }: M
 
   const activeProvider = providers.find(p => catalogProviderMatches(p, value.provider)) || null
 
-  const models = activeProvider
-    ? (activeProvider.models || []).map(m => (typeof m === 'string' ? m : m.id || m.name || ''))
-    : []
+  const models = modelIds(activeProvider)
 
   return (
     <div className="grid grid-cols-[1fr_1.4fr] gap-2.5">
@@ -247,7 +297,7 @@ export function ModelPicker({ bot = null, value, onChange, placeholderModel }: M
               setManualEntry(true)
             } else {
               const prov = providers.find(p => p.slug === v)
-              const provModels = (prov?.models || []).map(m => (typeof m === 'string' ? m : m.id || m.name || ''))
+              const provModels = modelIds(prov)
               const first = provModels[0] || ''
               onChange({
                 provider: v,

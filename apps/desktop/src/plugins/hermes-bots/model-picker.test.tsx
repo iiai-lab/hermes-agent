@@ -228,3 +228,69 @@ describe('a saved custom provider', () => {
     expect(screen.getByText('lab-small')).toBeTruthy()
   })
 })
+
+/**
+ * A non-default bot's gateway reports a plugin provider (Cursor SDK, Claude
+ * SDK) as an unconfigured skeleton — `models: []` — because plugin discovery
+ * and credentials are per profile home. The default gateway lists the same
+ * provider with its real catalog. The profile editor must still offer those
+ * models as a dropdown, not a free-text box.
+ */
+describe('a provider the bot’s own gateway lists without models', () => {
+  const botRow = (slug: string, name: string, models: string[] = []) => ({
+    authenticated: false,
+    models,
+    name,
+    slug
+  })
+
+  it.each([
+    ['cursor', 'Cursor SDK', ['auto', 'composer-2.5']],
+    [
+      'claude-subscription-directsdk-experimental',
+      'Claude Subscription DirectSDK (Experimental)',
+      ['claude-sonnet-5-5[1m]']
+    ]
+  ])('offers the default gateway’s %s catalog as a dropdown', async (slug, name, catalog) => {
+    hostMock.requestProfile.mockResolvedValue({ providers: [botRow(slug, name)] })
+    hostMock.request.mockResolvedValue({ providers: [{ authenticated: true, models: catalog, name, slug }] })
+
+    const { container } = mountWithSelection(remoteBot, { model: '', provider: slug })
+
+    await waitFor(() => expect(screen.getByText(catalog[0])).toBeTruthy())
+    expect(hostMock.request).toHaveBeenCalledWith('model.options', { explicit_only: false, include_unconfigured: true })
+    // The model field is the dropdown, so the free-text model box is gone.
+    expect(container.querySelectorAll('input')).toHaveLength(0)
+  })
+
+  it('keeps the bot’s own catalog when it has one, and never asks the default gateway', async () => {
+    hostMock.requestProfile.mockResolvedValue({ providers: [botRow('prov', 'Prov', ['bot-model'])] })
+    hostMock.request.mockResolvedValue({ providers: [{ models: ['default-model'], slug: 'prov' }] })
+
+    mountWithSelection(remoteBot, { model: 'bot-model', provider: 'prov' })
+
+    await waitFor(() => expect(screen.getByText('bot-model')).toBeTruthy())
+    expect(screen.queryByText('default-model')).toBeNull()
+    expect(hostMock.request).not.toHaveBeenCalled()
+  })
+
+  it('falls back to the free-text model box when the default gateway cannot answer either', async () => {
+    hostMock.requestProfile.mockResolvedValue({ providers: [botRow('cursor', 'Cursor SDK')] })
+    hostMock.request.mockRejectedValue(new Error('gateway down'))
+
+    const { container } = mountWithSelection(remoteBot, { model: '', provider: 'cursor' })
+
+    await waitFor(() => expect(hostMock.request).toHaveBeenCalled())
+    await waitFor(() => expect(container.querySelectorAll('input')).toHaveLength(1))
+  })
+
+  it('does not double-read the ambient gateway for a bot that already rides it', async () => {
+    hostMock.request.mockResolvedValue({ providers: [botRow('cursor', 'Cursor SDK')] })
+
+    mountWithSelection({ name: 'default' } as RosterRow, { model: '', provider: 'cursor' })
+
+    await waitFor(() => expect(hostMock.request).toHaveBeenCalledTimes(1))
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(hostMock.request).toHaveBeenCalledTimes(1)
+  })
+})
