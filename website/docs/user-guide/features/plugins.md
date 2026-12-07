@@ -499,6 +499,26 @@ never delays starting a session, and an offline check costs one warning.
 Code the scheduled check updates loads in new sessions; a running session keeps
 the code it already imported. The setting is per profile.
 
+### Installing a plugin in every profile
+
+Profiles are separate islands: a plugin installed in one home is invisible to the others, so a model provider
+such as `cursor-provider` stays "not signed in" in a profile that never received it. Catalog entries marked
+`default: true` (official or verified tier only) are installed in every home automatically. To give a plugin
+of any tier the same treatment, list its catalog name in the **default** profile's `config.yaml`:
+
+```yaml
+plugins:
+  install_in_every_profile:
+    - cursor-provider
+```
+
+Every existing profile then gets it at the next default-plugins pass (`hermes update`, the next start, or
+`python -m hermes_cli.default_plugins ensure`), and each profile you create afterwards gets it at creation.
+Naming a plugin is your trust decision: it runs in every profile. Only the default profile's list is read.
+A profile you removed or disabled the plugin in keeps that choice. Removing a name stops future installs;
+copies already placed stay until `hermes plugins remove <name>` in each profile. The plugin's own
+credentials are not shared by this setting.
+
 The same switch and an "Update all" action are on every surface:
 
 | Surface | Update all | Auto-update |

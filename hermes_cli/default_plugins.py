@@ -94,10 +94,26 @@ def start_waits_for(entry) -> bool:
     return entry.category != "platform"
 
 
+_OWNER_KEY = "install_in_every_profile"
+
+
+def _owner_named() -> frozenset[str]:
+    """Catalog names the owner listed in the DEFAULT home's ``plugins.install_in_every_profile``. Naming a
+    plugin there is the owner's own trust decision, so it joins the defaults whatever its catalog tier;
+    anything but a list of names (a bare string, a mapping) names nothing."""
+    from hermes_cli.left_core_migration.homes import _read_config
+    from hermes_constants import get_default_hermes_root
+    plugins = _read_config(Path(get_default_hermes_root())).get("plugins")
+    names = plugins.get(_OWNER_KEY) if isinstance(plugins, dict) else None
+    return frozenset(str(name) for name in names) if isinstance(names, list) else frozenset()
+
+
 def _filter_defaults(entries: list) -> list:
     from hermes_cli.plugin_catalog import DEFAULT_TIERS
+    named = _owner_named()
     return [entry for entry in entries
-            if entry.default and entry.tier in DEFAULT_TIERS and _runs_here(entry) and not _core_still_ships(entry)]
+            if (entry.default and entry.tier in DEFAULT_TIERS or entry.name in named)
+            and _runs_here(entry) and not _core_still_ships(entry)]
 
 
 def default_entries() -> list:
