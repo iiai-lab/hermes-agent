@@ -160,7 +160,7 @@ describe('external CLI sign-in step', () => {
           docs_url: '',
           flow: 'external',
           id: 'claude-subscription-directsdk-experimental',
-          name: 'Claude Subscription DirectSDK (Experimental)',
+          name: 'Claude SDK',
           status: { logged_in: false }
         },
         status: 'external_pending'
