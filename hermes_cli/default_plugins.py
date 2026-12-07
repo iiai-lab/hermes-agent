@@ -94,10 +94,31 @@ def start_waits_for(entry) -> bool:
     return entry.category != "platform"
 
 
+_OWNER_KEY = "install_in_every_profile"
+
+
+def _owner_named() -> frozenset[str]:
+    """Catalog names the owner listed in the DEFAULT home's ``plugins.install_in_every_profile`` (managed
+    overlay applied, like the plugin loader reads it). Naming a plugin there is the owner's own trust
+    decision, so it joins the defaults whatever its catalog tier; anything but a list of names (a bare
+    string, a mapping, a non-string element) names nothing. The default home is the root a bound profile
+    belongs to (``dependency_home_root``), never that profile's own config."""
+    from hermes_cli.left_core_migration.homes import _layered_config
+    from pm.environments import dependency_home_root
+    config = _layered_config(Path(dependency_home_root()))
+    plugins = config.get("plugins") if isinstance(config, dict) else None  # valid YAML need not be a mapping
+    names = plugins.get(_OWNER_KEY) if isinstance(plugins, dict) else None
+    if not isinstance(names, list):
+        return frozenset()
+    return frozenset(name.strip() for name in names if isinstance(name, str) and name.strip())
+
+
 def _filter_defaults(entries: list) -> list:
     from hermes_cli.plugin_catalog import DEFAULT_TIERS
+    named = _owner_named()
     return [entry for entry in entries
-            if entry.default and entry.tier in DEFAULT_TIERS and _runs_here(entry) and not _core_still_ships(entry)]
+            if (entry.default and entry.tier in DEFAULT_TIERS or entry.name in named)
+            and _runs_here(entry) and not _core_still_ships(entry)]
 
 
 def default_entries() -> list:
@@ -549,7 +570,7 @@ def _live_cache_signature() -> Optional[str]:
 
 def _read_settled_record(path: Path) -> dict:
     """Read ``cache/default-plugins.settled``; legacy plain-text identity files return ``defaults_hash=None``."""
-    empty = {"identity": "", "defaults_hash": None, "defaults": None, "live_cache_sig": None}
+    empty = {"identity": "", "defaults_hash": None, "defaults": None, "live_cache_sig": None, "owner_named": None}
     try:
         raw = path.read_text(encoding="utf-8-sig").strip() if path.is_file() else ""
     except OSError:
@@ -565,11 +586,13 @@ def _read_settled_record(path: Path) -> dict:
     if not isinstance(data, dict):
         return empty
     dhash, live_sig, defaults = data.get("defaults_hash"), data.get("live_cache_sig"), data.get("defaults")
+    owner = data.get("owner_named")
     return {
         "identity": data["identity"] if isinstance(data.get("identity"), str) else "",
         "defaults_hash": dhash if isinstance(dhash, str) and dhash else None,
         "defaults": [str(n) for n in defaults] if isinstance(defaults, list) else None,
         "live_cache_sig": live_sig if isinstance(live_sig, str) and live_sig else None,
+        "owner_named": [str(n) for n in owner] if isinstance(owner, list) else None,
     }
 
 
@@ -580,7 +603,8 @@ def _read_settled(path: Path) -> tuple[str, Optional[str]]:
 
 
 def _write_settled(path: Path, identity: str, defaults_hash: str, *,
-                   default_names: Optional[list[str]] = None, live_cache_sig: Optional[str] = None) -> None:
+                   default_names: Optional[list[str]] = None, live_cache_sig: Optional[str] = None,
+                   owner_named: Optional[list[str]] = None) -> None:
     from utils import atomic_write_text
     path.parent.mkdir(parents=True, exist_ok=True)
     payload: dict = {"identity": identity, "defaults_hash": defaults_hash}
@@ -588,17 +612,29 @@ def _write_settled(path: Path, identity: str, defaults_hash: str, *,
         payload["defaults"] = sorted(default_names)
     if live_cache_sig is not None:
         payload["live_cache_sig"] = live_cache_sig
+    if owner_named is not None:
+        payload["owner_named"] = sorted(owner_named)
     atomic_write_text(path, json.dumps(payload), tmp_prefix=f"{path.name}.tmp-")
+
+
+def _owner_recorded(root: Path) -> bool:
+    """Whether the settled marker was written for the owner's current ``install_in_every_profile`` list. A
+    marker from before the list was recorded, or for another list, is rewritten by the next pass."""
+    return _read_settled_record(_state(root, "settled"))["owner_named"] == sorted(_owner_named())
 
 
 def _is_settled_for(root: Path, entries: list) -> bool:
     saved_id, saved_hash = _read_settled(_state(root, "settled"))
-    return saved_hash is not None and saved_id == _identity() and saved_hash == _defaults_hash(entries)
+    return (saved_hash is not None and saved_id == _identity() and saved_hash == _defaults_hash(entries)
+            and _owner_recorded(root))
 
 
 def _fast_settled_hit(root: Path, allowed_homes: list[Path]) -> bool:
     """True when the settled marker proves the install identity, fresh live catalog cache, and every
-    allowed home's recorded defaults are unchanged — avoiding parsing all in-tree catalog YAML files."""
+    allowed home's recorded defaults are unchanged — avoiding parsing all in-tree catalog YAML files.
+    The owner's ``install_in_every_profile`` list is part of what was settled: a marker that never recorded
+    it (older format) or recorded another list re-evaluates once (the list is stored as written, so a name
+    the catalog lacks settles like any other and never makes this miss again)."""
     if default_entries is not _UNPATCHED_DEFAULT_ENTRIES:
         return False
     rec = _read_settled_record(_state(root, "settled"))
@@ -606,6 +642,8 @@ def _fast_settled_hit(root: Path, allowed_homes: list[Path]) -> bool:
         return False
     live_sig = _live_cache_signature()
     if live_sig is None or live_sig != rec["live_cache_sig"] or rec["identity"] != _identity():
+        return False
+    if rec["owner_named"] != sorted(_owner_named()):
         return False
     expected = rec["defaults"]
     return not expected or all(all(name in _recorded(home) for name in expected) for home in allowed_homes)
@@ -677,6 +715,7 @@ def install_and_record(*, say: Callable[[str], None] = print, wait: float = 900.
     with installer_lock(wait):
         while True:
             started = time.time()
+            owner_named = sorted(_owner_named())  # read before the pass: an edit meanwhile is settled by the next one
             outcome = _install_defaults_for_homes(
                 list(dependency_homes()),
                 say=say,
@@ -708,6 +747,7 @@ def install_and_record(*, say: Callable[[str], None] = print, wait: float = 900.
                 _defaults_hash(used_entries),
                 default_names=[e.name for e in used_entries],
                 live_cache_sig=_live_cache_signature(),
+                owner_named=owner_named,
             )
         return outcome
 
@@ -733,7 +773,7 @@ def step_install_default_plugins() -> dict:
             if _fast_settled_hit(root, allowed_homes):
                 return {"ok": True}
             saved_id, saved_hash = _read_settled(_state(root, "settled"))
-            if saved_hash is not None and saved_id == _identity():
+            if saved_hash is not None and saved_id == _identity() and _owner_recorded(root):
                 cached_entries = _cached_default_entries()
                 if (
                     cached_entries is not None

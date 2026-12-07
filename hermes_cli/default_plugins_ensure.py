@@ -352,6 +352,7 @@ def _record_settled_only(
                         _dp._defaults_hash(entries),
                         default_names=[e.name for e in entries],
                         live_cache_sig=_dp._live_cache_signature(),
+                        owner_named=sorted(_dp._owner_named()),
                     )
             return "done", (ENSURE_EXIT_OK, _ensure_payload("nothing-pending", [], [], [], t0))
     except TimeoutError:  # another installer holds the lock; its pass covers this one
