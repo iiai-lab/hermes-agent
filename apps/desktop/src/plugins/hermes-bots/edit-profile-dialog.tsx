@@ -28,12 +28,7 @@ import { labeled } from './dialog-parts'
 import { editedLook, type EditProfileLook } from './edit-profile-look'
 import { useBots } from './i18n'
 import { displayName } from './labels'
-import {
-  AdvancedProfileConfig,
-  applyAdvancedConfig,
-  emptyAdvancedState,
-  failedSectionsMessage
-} from './profile-config'
+import { AdvancedProfileConfig, applyAdvancedConfig, emptyAdvancedState, failedSectionsMessage } from './profile-config'
 import { botRosterMeta, requestForBot } from './routing'
 import type { AvatarAppearance, RosterRow } from './types'
 

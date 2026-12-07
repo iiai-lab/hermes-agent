@@ -73,6 +73,7 @@ const en: BotsMessages = {
     borrowedCatalogNote:
       'This model list is borrowed from the default profile. This bot is not signed in to the provider, so saving may fail.',
     modelSaveFailedHint: 'The model could not be saved (the provider may not be signed in on this bot).',
+    sentenceBreak: '. ',
     newDescription: 'A named teammate with its own memory, skills, and chat. It can message your other agents.',
     name: 'Name',
     title: 'Title',
@@ -506,6 +507,7 @@ const ja: BotsMessages = {
     borrowedCatalogNote:
       'このモデル一覧は default プロファイルのものです。この Bot はこのプロバイダーに未認証のため、保存できない場合があります。',
     modelSaveFailedHint: 'モデルを保存できませんでした（この Bot でプロバイダーが未認証の可能性があります）。',
+    sentenceBreak: '。',
     newDescription:
       '独自のメモリ、スキル、チャットを持つ名前付きの仲間です。他のエージェントとメッセージをやり取りできます。',
     name: '名前',
@@ -941,6 +943,7 @@ const zh: BotsMessages = {
     providerUnauthenticatedNote: '此 Bot 尚未登录该提供方，保存模型可能会失败。',
     borrowedCatalogNote: '此模型列表来自 default 配置文件。此 Bot 尚未登录该提供方，保存可能会失败。',
     modelSaveFailedHint: '无法保存模型（此 Bot 可能尚未登录该提供方）。',
+    sentenceBreak: '。',
     newDescription: '拥有独立记忆、技能和聊天的具名队友，可以与你的其他智能体互发消息。',
     name: '名称',
     title: '显示名称',
@@ -1360,6 +1363,7 @@ const zhHant: BotsMessages = {
     providerUnauthenticatedNote: '此 Bot 尚未登入該提供者，儲存模型可能會失敗。',
     borrowedCatalogNote: '此模型清單來自 default 設定檔。此 Bot 尚未登入該提供者，儲存可能會失敗。',
     modelSaveFailedHint: '無法儲存模型（此 Bot 可能尚未登入該提供者）。',
+    sentenceBreak: '。',
     newDescription: '擁有獨立記憶、技能和聊天的具名隊友，可以與你的其他智慧代理互傳訊息。',
     name: '名稱',
     title: '顯示名稱',

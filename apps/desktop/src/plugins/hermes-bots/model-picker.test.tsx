@@ -25,14 +25,18 @@ import { type ReactNode, useState } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { translateBots } from './i18n-test-helper'
-import { ModelPicker } from './model-picker'
-import type { RosterRow } from './types'
+import { defaultProfileDonor, ModelPicker } from './model-picker'
+import type { ProfileRoute, RosterRow } from './types'
 
 const { hostMock } = vi.hoisted(() => ({
   hostMock: {
     request: vi.fn(),
     requestProfile: vi.fn(),
-    state: { connectionId: { get: () => 'local' }, gateway: { get: () => 'open' }, profile: { get: (): string => 'default' } }
+    state: {
+      connectionId: { get: () => 'local' },
+      gateway: { get: () => 'open' },
+      profile: { get: (): string => 'default' }
+    }
   }
 }))
 
@@ -363,9 +367,7 @@ describe('a provider the bot’s own gateway lists without a catalog', () => {
     serve({
       default: { providers: [catalog('cursor', 'Cursor SDK', ['auto', 'composer-2.5'])] },
       own: {
-        providers: [
-          skeleton('cursor', 'Cursor SDK', { models: ['old-pinned-model'], source: 'configured-current' })
-        ]
+        providers: [skeleton('cursor', 'Cursor SDK', { models: ['old-pinned-model'], source: 'configured-current' })]
       }
     })
 
@@ -451,14 +453,24 @@ describe('who a bot may borrow a catalog from', () => {
   })
 
   it('does not read the default profile twice for the default bot itself', async () => {
-    serve({ own: { providers: [skeleton('cursor', 'Cursor SDK')] } })
+    // The default bot's own inventory is the default profile's: serve it there.
+    serve({ default: { providers: [skeleton('cursor', 'Cursor SDK')] } })
 
     mountWithSelection(haru, { model: '', provider: 'cursor' })
 
-    await waitFor(() => expect(hostMock.requestProfile).toHaveBeenCalledTimes(1))
+    // The bot's own read really rendered (its unauthenticated note shows) …
+    await waitFor(() => expect(screen.getByText(/not signed in to this provider/)).toBeTruthy())
     await new Promise(resolve => setTimeout(resolve, 50))
+    // … and exactly one read happened, none of it borrowed from itself or the ambient gateway.
     expect(routesAsked()).toEqual(['default'])
     expect(hostMock.request).not.toHaveBeenCalled()
+  })
+
+  it('names a donor only for a non-default bot on a local connection', () => {
+    expect(defaultProfileDonor(null)).toBeNull()
+    expect(defaultProfileDonor(localRoute('default') as ProfileRoute)).toBeNull()
+    expect(defaultProfileDonor(remoteBot.route as ProfileRoute)).toBeNull()
+    expect(defaultProfileDonor(localRoute('manga-name-director') as ProfileRoute)?.route).toEqual(localRoute('default'))
   })
 
   it('does not double-read the ambient gateway for a bot that already rides it', async () => {
@@ -511,6 +523,49 @@ describe('switching provider keeps the model field and the saved state in step',
 
     await waitFor(() => expect(stateOf()).toEqual({ model: 'auto', provider: 'cursor' }))
     expect(screen.getByText('composer-2.5')).toBeTruthy()
+  })
+})
+
+describe('a pending first model never lands in a field the user took over', () => {
+  const pendingSetup = () => {
+    let resolveDefault!: (value: unknown) => void
+    hostMock.requestProfile.mockImplementation((route: { profile: string }) =>
+      route.profile === 'default'
+        ? new Promise(resolve => {
+            resolveDefault = resolve
+          })
+        : Promise.resolve({ providers: [skeleton('cursor', 'Cursor SDK')] })
+    )
+
+    return (inventory: unknown) => resolveDefault(inventory)
+  }
+
+  const borrowed = { providers: [catalog('cursor', 'Cursor SDK', ['auto', 'composer-2.5'])] }
+
+  it('stays out of the manual-entry field', async () => {
+    const resolveDefault = pendingSetup()
+    mountHarness(manga)
+
+    fireEvent.click(await screen.findByText(/Cursor SDK \(cursor\)/))
+    fireEvent.click(screen.getByText(/Enter manually/))
+
+    resolveDefault(borrowed)
+    await new Promise(resolve => setTimeout(resolve, 50))
+
+    expect(stateOf()).toEqual({ model: '', provider: 'cursor' })
+  })
+
+  it('stays out of an inherited (cleared) selection', async () => {
+    const resolveDefault = pendingSetup()
+    mountHarness(manga)
+
+    fireEvent.click(await screen.findByText(/Cursor SDK \(cursor\)/))
+    fireEvent.click(screen.getByText('Inherit (launch profile)'))
+
+    resolveDefault(borrowed)
+    await new Promise(resolve => setTimeout(resolve, 50))
+
+    expect(stateOf()).toEqual({ model: '', provider: '' })
   })
 })
 

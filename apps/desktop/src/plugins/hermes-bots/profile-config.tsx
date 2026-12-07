@@ -486,10 +486,10 @@ interface ProfileConfigureResult {
  *  that did not apply almost always means the bot is not signed in to the chosen
  *  provider (the gateway validates it in the bot's own profile), so say so. */
 export function failedSectionsMessage(failedSections: string[]): string {
-  const { sectionsFailed, modelSaveFailedHint } = botsText().editor
+  const { modelSaveFailedHint, sectionsFailed, sentenceBreak } = botsText().editor
   const message = sectionsFailed(failedSections.join(', '))
 
-  return failedSections.includes('model') ? `${message} ${modelSaveFailedHint}` : message
+  return failedSections.includes('model') ? `${message}${sentenceBreak}${modelSaveFailedHint}` : message
 }
 
 /** Persist only the dirty sections of the advanced editor. */

@@ -19,7 +19,7 @@ import {
   useI18n,
   useQuery
 } from '@hermes/plugin-sdk'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 
 import { labeled } from './dialog-parts'
 import { useBots } from './i18n'
@@ -123,7 +123,7 @@ export function withFallbackModels(
 /** The default profile on the bot's own (local) connection — the only place a
  *  bot may borrow a catalog from. A remote connection has its own plugins and
  *  models, and the default bot has nothing to borrow from itself. */
-function defaultProfileDonor(route: null | ProfileRoute): null | Partial<RosterRow> {
+export function defaultProfileDonor(route: null | ProfileRoute): null | Partial<RosterRow> {
   if (!route || route.mode !== 'local' || route.targetProfile === DEFAULT_PROFILE) {
     return null
   }
@@ -252,19 +252,19 @@ export function ModelPicker({ bot = null, value, onChange, placeholderModel }: M
   // no first model to pick yet. The field shows "loading" meanwhile; once the
   // catalog lands, state takes the first model — what the dropdown shows is
   // what a save sends.
-  const pendingFirstModel = useRef<null | string>(null)
+  const [pendingFirstModel, setPendingFirstModel] = useState<null | string>(null)
 
   useEffect(() => {
-    if (pendingFirstModel.current === null || pendingFirstModel.current !== value.provider || fallbackPending) {
+    if (pendingFirstModel === null || pendingFirstModel !== value.provider || fallbackPending) {
       return
     }
 
-    pendingFirstModel.current = null
+    setPendingFirstModel(null)
 
     if (!value.model && models[0]) {
       onChange({ model: models[0] })
     }
-  }, [fallbackPending, models, onChange, value.model, value.provider])
+  }, [fallbackPending, models, onChange, pendingFirstModel, value.model, value.provider])
 
   if (isLoading) {
     return (
@@ -359,6 +359,10 @@ export function ModelPicker({ bot = null, value, onChange, placeholderModel }: M
           t.settings.model.provider,
           <Select
             onValueChange={v => {
+              // Any pick supersedes a pending "first model" — a manual-entry or
+              // inherit choice must never get a borrowed model written into it later.
+              setPendingFirstModel(null)
+
               if (v === NONE) {
                 onChange({
                   provider: '',
@@ -370,7 +374,7 @@ export function ModelPicker({ bot = null, value, onChange, placeholderModel }: M
                 const prov = providers.find(p => p.slug === v)
                 const provModels = modelIds(prov)
                 const first = provModels[0] || ''
-                pendingFirstModel.current = !first && prov && fallbackPending && lacksCatalog(prov) ? v : null
+                setPendingFirstModel(!first && prov && fallbackPending && lacksCatalog(prov) ? v : null)
                 onChange({
                   provider: v,
                   model: prov && provModels.includes(value.model) ? value.model : first

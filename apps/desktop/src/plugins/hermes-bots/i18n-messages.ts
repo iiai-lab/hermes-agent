@@ -36,6 +36,7 @@ export type BotsMessages = {
     providerUnauthenticatedNote: string
     borrowedCatalogNote: string
     modelSaveFailedHint: string
+    sentenceBreak: string
     newDescription: string
     name: string
     title: string
