@@ -161,18 +161,29 @@ def _check_registry_scope(request, profile_id, launch_home):
         raise PermissionError('profile_scope_mismatch')
 
 
+def _presented_at(scope):
+    """When the listener first saw this request (``hermes.request_presented_at``), or None.
+
+    The ticket TTL governs mint -> presentation, so the redeem judges expiry against the
+    presentation stamp, not against its own (queue-delayed) execution time."""
+    return scope.get('hermes.request_presented_at')
+
+
 def _redeem_http_ticket(store, ticket, request):
     from gateway.runtime_bootstrap import _PURPOSE_CAPABILITIES
+    presented_at = _presented_at(request.scope)
     try:
-        grant = store.redeem(ticket, profile_id=None, purpose='native-http')
+        grant = store.redeem(ticket, profile_id=None, purpose='native-http', presented_at=presented_at)
     except PermissionError:
         # Only these host-management operations accept a dedicated same-user grant.
         # Wrong-purpose redemption does not consume a ticket; ordinary profile grants
         # still reach _check_profile_scope and remain unable to create, move or delete profiles.
         if request.method == 'POST' and request.url.path.rstrip('/') == '/api/profiles':
-            grant = store.redeem(ticket, profile_id=None, purpose='native-profile-create')
+            grant = store.redeem(ticket, profile_id=None, purpose='native-profile-create',
+                                 presented_at=presented_at)
         elif _registry_target(request) is not None:
-            grant = store.redeem(ticket, profile_id=None, purpose='native-profile-registry')
+            grant = store.redeem(ticket, profile_id=None, purpose='native-profile-registry',
+                                 presented_at=presented_at)
         else:
             raise
     # The issuer's own purpose -> capability table, not a second copy of it.
@@ -234,7 +245,8 @@ def redeem_native_ws(conn):
     runner, store = gate
     from gateway.session_authorities import authority_for_profile_id
     try:
-        grant = store.redeem(tickets[0], profile_id=None, purpose='native-http')
+        grant = store.redeem(tickets[0], profile_id=None, purpose='native-http',
+                             presented_at=_presented_at(conn.scope))
         if (grant['capabilities'] != frozenset({'http:owner'})
                 or authority_for_profile_id(runner, grant['profile_id']) is None):
             return None
@@ -263,7 +275,8 @@ def redeem_audio_ws(ws):
     runner, store = gate
     from gateway.session_authorities import authority_for_profile_id
     try:
-        grant = store.redeem(ticket, profile_id=None, purpose='interactive')
+        grant = store.redeem(ticket, profile_id=None, purpose='interactive',
+                             presented_at=_presented_at(ws.scope))
         if authority_for_profile_id(runner, grant['profile_id']) is None:
             return None
         for value in ws.query_params.getlist('profile'):
