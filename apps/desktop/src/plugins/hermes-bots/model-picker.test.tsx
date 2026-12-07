@@ -61,7 +61,11 @@ vi.mock('@hermes/plugin-sdk', async () => {
     SelectItem: function SelectItem({ children, value }: { children: ReactNode; value: string }) {
       const pick = useContext(PickContext)
 
-      return <div onClick={() => pick(value)}>{children}</div>
+      return (
+        <div data-select-value={value} onClick={() => pick(value)}>
+          {children}
+        </div>
+      )
     },
     SelectTrigger: ({ children }: { children: ReactNode }) => <div>{children}</div>,
     SelectValue: () => null,
@@ -224,6 +228,74 @@ describe('the manual-entry form vs the dropdowns (#121875)', () => {
     // form — it is the user's choice, not the catalog's.
     fireEvent.click(screen.getByRole('button'))
     await waitFor(() => expect(isFreeText(container)).toBe(false))
+  })
+})
+
+describe('provider option labels', () => {
+  /** The real SelectItem mirrors its children into the trigger, so what the
+   *  list shows is what the closed field shows. The stub exposes each item's
+   *  stored `value` as a data attribute so the label and value are read together. */
+  async function providerRows(providers: Array<{ models?: string[]; name?: string; slug: string }>) {
+    hostMock.requestProfile.mockResolvedValue({ providers })
+
+    const { container } = mountWithSelection(remoteBot, { model: '', provider: '' })
+
+    await waitFor(() => expect(container.querySelector('[data-testid="spinner"]')).toBeNull())
+
+    return Array.from(container.querySelectorAll('[data-select-value]')).map(row => ({
+      label: row.textContent,
+      value: row.getAttribute('data-select-value')
+    }))
+  }
+
+  const providerOnly = (rows: Array<{ label: null | string; value: null | string }>) =>
+    rows.filter(r => !r.value?.startsWith('__'))
+
+  it('shows the name alone, without the slug in parentheses', async () => {
+    const rows = await providerRows([
+      { name: 'Claude SDK', slug: 'claude-subscription-directsdk-experimental' },
+      { name: 'Nous', slug: 'nous' }
+    ])
+
+    // The special rows ("Inherit (launch profile)") carry their own wording.
+    expect(providerOnly(rows).map(r => r.label)).toEqual(['Claude SDK', 'Nous'])
+  })
+
+  it('keeps the slug as the stored value', async () => {
+    const rows = await providerRows([{ name: 'Claude SDK', slug: 'claude-subscription-directsdk-experimental' }])
+
+    expect(rows).toContainEqual({ label: 'Claude SDK', value: 'claude-subscription-directsdk-experimental' })
+  })
+
+  it('falls back to the slug when the provider has no name', async () => {
+    const rows = await providerRows([{ slug: 'bare-slug' }])
+
+    expect(rows).toContainEqual({ label: 'bare-slug', value: 'bare-slug' })
+  })
+
+  it('appends the slug only to rows whose name another provider shares', async () => {
+    const rows = await providerRows([
+      { name: 'Same', slug: 'same-a' },
+      { name: 'Same', slug: 'same-b' },
+      { name: 'Unique', slug: 'unique' }
+    ])
+
+    expect(rows).toContainEqual({ label: 'Same (same-a)', value: 'same-a' })
+    expect(rows).toContainEqual({ label: 'Same (same-b)', value: 'same-b' })
+    expect(rows).toContainEqual({ label: 'Unique', value: 'unique' })
+  })
+
+  it('keeps the unsigned-in suffix after the bare name', async () => {
+    const rows = await providerRows([{ authenticated: false, name: 'Cursor SDK', slug: 'cursor' } as never])
+
+    expect(providerOnly(rows)[0]?.label).toMatch(/^Cursor SDK — /)
+    expect(providerOnly(rows)[0]?.label).not.toContain('(cursor)')
+  })
+
+  it('leaves the special rows alone', async () => {
+    const rows = await providerRows([{ name: 'Prov', slug: 'prov' }])
+
+    expect(rows.filter(r => r.value?.startsWith('__')).map(r => r.value)).toEqual(['__default__', '__custom__'])
   })
 })
 
@@ -496,7 +568,7 @@ describe('switching provider keeps the model field and the saved state in step',
     mountHarness(manga)
 
     await waitFor(() => expect(routesAsked()).toContain('default'))
-    fireEvent.click(await screen.findByText(/Cursor SDK \(cursor\)/))
+    fireEvent.click(await screen.findByText(/^Cursor SDK/))
 
     await waitFor(() => expect(stateOf()).toEqual({ model: 'auto', provider: 'cursor' }))
   })
@@ -513,7 +585,7 @@ describe('switching provider keeps the model field and the saved state in step',
 
     const { container } = mountHarness(manga)
 
-    fireEvent.click(await screen.findByText(/Cursor SDK \(cursor\)/))
+    fireEvent.click(await screen.findByText(/^Cursor SDK/))
 
     // Nothing to pick yet: the field says so instead of pretending, and state is still empty.
     await waitFor(() => expect(inputs(container)[0]?.placeholder).toBe('Loading models…'))
@@ -546,7 +618,7 @@ describe('a pending first model never lands in a field the user took over', () =
     const resolveDefault = pendingSetup()
     mountHarness(manga)
 
-    fireEvent.click(await screen.findByText(/Cursor SDK \(cursor\)/))
+    fireEvent.click(await screen.findByText(/^Cursor SDK/))
     fireEvent.click(screen.getByText(/Enter manually/))
 
     resolveDefault(borrowed)
@@ -559,7 +631,7 @@ describe('a pending first model never lands in a field the user took over', () =
     const resolveDefault = pendingSetup()
     mountHarness(manga)
 
-    fireEvent.click(await screen.findByText(/Cursor SDK \(cursor\)/))
+    fireEvent.click(await screen.findByText(/^Cursor SDK/))
     fireEvent.click(screen.getByText('Inherit (launch profile)'))
 
     resolveDefault(borrowed)
@@ -580,7 +652,7 @@ describe('telling the user the bot is not signed in', () => {
 
     await waitFor(() => expect(screen.getByText(/borrowed from the default profile/)).toBeTruthy())
     expect(screen.getByText(/Set CURSOR_API_KEY to sign in\./)).toBeTruthy()
-    expect(screen.getByText(/Cursor SDK \(cursor\) — not signed in on this bot/)).toBeTruthy()
+    expect(screen.getByText(/^Cursor SDK — not signed in on this bot/)).toBeTruthy()
   })
 
   it('stays quiet for a provider the bot is signed in to', async () => {
