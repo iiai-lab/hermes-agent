@@ -343,3 +343,26 @@ def test_the_foreign_lock_record_is_fsynced_under_a_per_writer_temp(tmp_path, mo
     assert [(dst, count > 0) for _src, dst, count in replaced] == [(marker, True)]
     assert replaced[0][0].name != marker.name + ".tmp"
     assert marker.read_text(encoding="utf-8").endswith(f"foreign_lock={er._lock_identity(lock)}\n")
+
+
+@pytest.mark.parametrize(
+    ("argv", "env_value", "expected"),
+    [
+        (["hermes", "kanban", "list"], "1", True),  # periodic supervisor: no external secrets
+        (["hermes", "kanban", "list"], None, False),  # switch off: unchanged behaviour
+        (["hermes", "kanban", "list"], "0", False),
+        (["hermes", "kanban", "list"], "true", False),  # only the literal "1" counts
+        (["hermes", "chat"], "1", False),  # leaked switch never strips chat credentials
+        (["hermes", "gateway", "run"], "1", False),  # ... nor the gateway's
+        (["hermes", "cron", "run"], "1", False),
+        (["hermes", "update"], None, True),  # existing updater rule untouched
+    ],
+)
+def test_skip_external_secret_sources_kanban_switch(monkeypatch, argv, env_value, expected):
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(er, "_UPDATE_RETRY_RECOVERED", False)
+    if env_value is None:
+        monkeypatch.delenv(er.SKIP_EXTERNAL_SECRETS_ENV, raising=False)
+    else:
+        monkeypatch.setenv(er.SKIP_EXTERNAL_SECRETS_ENV, env_value)
+    assert er._should_skip_external_secret_sources() is expected

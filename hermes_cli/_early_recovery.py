@@ -66,6 +66,9 @@ def restore_quarantined_shims(
 # process just consumed. Process-local on purpose so children do not inherit the exception.
 _UPDATE_RETRY_RECOVERED = False
 
+# Opt-in switch for ``hermes kanban`` launches only (see _should_skip_external_secret_sources).
+SKIP_EXTERNAL_SECRETS_ENV = "HERMES_SKIP_EXTERNAL_SECRETS"
+
 
 def _should_skip_external_secret_sources() -> bool:
     """True inside any ``hermes update`` process (and its import probes).
@@ -77,8 +80,18 @@ def _should_skip_external_secret_sources() -> bool:
     120s critical-module import probe and be reported as an import-health timeout.
     Profile flags are stripped before ``hermes_cli.main`` loads dotenv, so ``argv[1]`` is
     the authoritative subcommand.
+
+    Also True for a ``hermes kanban ...`` launch whose caller set
+    ``HERMES_SKIP_EXTERNAL_SECRETS=1``: periodic supervisors (kanban governor / autopilot /
+    watchdogs) start a fresh ``hermes kanban`` every few minutes, each of which would otherwise
+    re-read every ``secrets.onepassword.env`` reference and spend the shared 1Password daily
+    budget on keys a kanban CLI call never uses. The switch is honoured only for the ``kanban``
+    subcommand (it touches kanban.db, no provider keys), so it cannot silently strip credentials
+    from ``chat`` / ``gateway`` / cron runs even if it leaks into their environment.
     """
-    return _UPDATE_RETRY_RECOVERED or sys.argv[1:2] == ["update"]
+    if _UPDATE_RETRY_RECOVERED or sys.argv[1:2] == ["update"]:
+        return True
+    return sys.argv[1:2] == ["kanban"] and os.environ.get(SKIP_EXTERNAL_SECRETS_ENV) == "1"
 
 
 def _project_root() -> Path:
