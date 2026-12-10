@@ -29,17 +29,21 @@ from agent.turn_context_compaction import (
 
 logger = logging.getLogger("agent.conversation_loop")
 
-# Estimate-path re-arm guard (post-tool churn fix): when the post-tool pressure figure is the
-# whole-request ROUGH estimate (no usage anchor and the route never reports usage), a committed
-# compression arms a floor = post-compression estimate × ratio, and further estimate-driven
-# post-tool compressions stay deferred until the estimate grows past that floor or the cooldown
-# lapses. Why: the rough estimate counts the system prompt + tool schemas (tens of K on a
-# 50-tool agent) plus the protected tail a compression cannot shrink, so right after a commit it
-# is already back over a fixed threshold and the loop re-fires every tool round — measured
-# 2026-12-06: 19 committed post-tool compressions in 60 minutes on one worker chain, ~22s apart.
+# Estimate-path re-arm guard: when the post-tool pressure figure is the whole-request ROUGH
+# estimate (no usage anchor and no real ``last_prompt_tokens`` — a usage-less response, restart,
+# rewind), a COMMITTED compression arms a floor = max(post-compression estimate, threshold) ×
+# ratio, and further estimate-driven post-tool compressions stay deferred until the estimate
+# grows past that floor or the cooldown lapses. Why: the rough estimate counts the system
+# prompt + tool schemas (tens of K on a 50-tool agent) plus the protected tail a compression
+# cannot shrink, so right after a commit it is already back near a fixed threshold and the loop
+# re-fires every few tool rounds (the rough figure ran ~2x the measured prompt on long
+# single-turn worker runs). The guard only bounds that churn: the spacing between commits is
+# min(cooldown, time for the estimate to climb to the floor), not a fixed cooldown. The floor is
+# not clamped to the context window, so on a high-percent small-window config (floor above the
+# window) the cooldown is the only release.
 # Anchored figures (real provider usage) bypass the guard by construction, and the guard lapses,
 # so genuinely growing context still compacts (the estimate must remain a usable signal on
-# usage-less routes, #2153; the provider's own overflow path is untouched).
+# usage-less routes, #2153). The pre-API gate and the provider's overflow/413 path never consult it.
 _ESTIMATE_REARM_COOLDOWN_SEC = 600.0
 _ESTIMATE_REARM_GROWTH_RATIO = 1.25
 
@@ -47,9 +51,11 @@ _ESTIMATE_REARM_GROWTH_RATIO = 1.25
 def _arm_estimate_rearm(agent: Any, compressor: Any, messages: list, active_system_prompt: Any) -> None:
     """Arm the estimate-path re-arm guard after a COMMITTED post-tool compression.
 
-    Records the post-compression whole-request estimate so subsequent tool rounds skip while the
-    (inflated) rough figure is still under floor×ratio. Best-effort: on any failure the guard
-    stays unarmed and behavior is exactly as before the guard existed.
+    Floor = max(post-compression whole-request estimate, trigger threshold) × growth ratio, so
+    subsequent tool rounds skip until the (inflated) rough figure is a full ratio above BOTH. The
+    threshold term matters: when the post-commit estimate lands well below the trigger, a floor
+    based on it alone sits at or under the trigger and would defer nothing. Best-effort: on any
+    failure the guard stays unarmed and behavior is exactly as before the guard existed.
     """
     from agent.conversation_loop import _midturn_request_pressure_tokens  # lazy: cycle
     from agent.model_metadata import estimate_request_tokens_rough
@@ -59,9 +65,10 @@ def _arm_estimate_rearm(agent: Any, compressor: Any, messages: list, active_syst
             agent, messages, active_system_prompt or "",
             estimate_request_tokens_rough(messages, tools=agent.tools or None),
         )
+        _threshold = int(getattr(compressor, "threshold_tokens", 0) or 0)
         compressor._estimate_rearm_after_commit = (
             time.monotonic() + _ESTIMATE_REARM_COOLDOWN_SEC,
-            _after * _ESTIMATE_REARM_GROWTH_RATIO,
+            max(_after, _threshold) * _ESTIMATE_REARM_GROWTH_RATIO,
         )
     except Exception:
         logger.debug("estimate re-arm floor not computed; guard stays inactive", exc_info=True)
@@ -415,9 +422,10 @@ def compress_after_tool_results(
             # — a temporary defer, not evidence about compressibility.
             compression_attempts -= 1
         else:
-            if _estimate_pressure_path:
-                # Committed on the rough-estimate path: arm the re-arm guard so the next
-                # tool rounds don't immediately re-fire on the same inflated figure.
+            if _estimate_pressure_path and messages is not _post_tool_input:
+                # Committed on the rough-estimate path (a no-op — failed/aborted/rejected/gated
+                # pass — hands back the input list and must not arm): arm the re-arm guard so the
+                # next tool rounds don't immediately re-fire on the same inflated figure.
                 _arm_estimate_rearm(agent, _compressor, messages, active_system_prompt)
             conversation_history = conversation_history_after_compression(
                 agent, messages, conversation_history

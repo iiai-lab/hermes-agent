@@ -19,6 +19,7 @@ import pytest
 from agent import turn_preflight
 from agent.turn_preflight import (
     _ESTIMATE_REARM_COOLDOWN_SEC,
+    _ESTIMATE_REARM_GROWTH_RATIO,
     compress_after_tool_results,
 )
 
@@ -162,6 +163,105 @@ def test_real_usage_pressure_bypasses_guard():
     with pytest.raises(_Stop):
         _drive(agent, _messages())
     assert calls == ["post_tool"]
+
+
+def test_floor_is_anchored_on_threshold_when_post_commit_estimate_is_below_it(
+    monkeypatch,
+):
+    """A post-commit rough estimate under the trigger must not yield a floor at/below the trigger
+    (it would defer nothing); the floor must clear the threshold by the ratio."""
+    agent = _agent(messages_out=_messages(size=100), threshold_tokens=50_000)
+
+    def _stop_after_arm(_agent, _messages, _history):
+        raise _Stop
+
+    monkeypatch.setattr(
+        turn_preflight, "conversation_history_after_compression", _stop_after_arm
+    )
+    with pytest.raises(_Stop):
+        _drive(agent, _messages())
+
+    _until, floor = agent.context_compressor._estimate_rearm_after_commit
+    assert floor == pytest.approx(50_000 * _ESTIMATE_REARM_GROWTH_RATIO)
+
+
+def test_floor_follows_post_commit_estimate_when_it_exceeds_threshold(monkeypatch):
+    """Post-commit rough already above the trigger -> floor scales from that estimate."""
+    agent = _agent(messages_out=_messages(size=40_000), threshold_tokens=100)
+
+    def _stop_after_arm(_agent, _messages, _history):
+        raise _Stop
+
+    monkeypatch.setattr(
+        turn_preflight, "conversation_history_after_compression", _stop_after_arm
+    )
+    with pytest.raises(_Stop):
+        _drive(agent, _messages())
+
+    _until, floor = agent.context_compressor._estimate_rearm_after_commit
+    assert floor > 100 * _ESTIMATE_REARM_GROWTH_RATIO
+
+
+def test_noop_compression_returning_same_list_does_not_arm_guard():
+    """A failed/aborted/gated pass hands the input list back; that is not a commit."""
+    calls: list = []
+    messages = _messages()
+    agent = _agent(messages_out=messages, calls=calls)  # lock flag stays falsy
+    _drive(agent, messages)
+    assert calls == ["post_tool"]
+    assert (
+        getattr(agent.context_compressor, "_estimate_rearm_after_commit", None) is None
+    )
+
+
+def _real_compressor():
+    from unittest.mock import patch
+
+    from agent.context_compressor import ContextCompressor
+
+    with patch(
+        "agent.context_compressor.get_model_context_length", return_value=100_000
+    ):
+        return ContextCompressor(
+            model="test/model",
+            threshold_percent=0.85,
+            protect_first_n=2,
+            protect_last_n=2,
+            quiet_mode=True,
+        )
+
+
+def _arm(cc) -> tuple:
+    armed = (time.monotonic() + _ESTIMATE_REARM_COOLDOWN_SEC, 1_000_000.0)
+    cc._estimate_rearm_after_commit = armed
+    return armed
+
+
+def test_real_compressor_starts_disarmed():
+    assert getattr(_real_compressor(), "_estimate_rearm_after_commit", None) is None
+
+
+def test_session_boundary_disarms_guard():
+    """/new, /reset and session end must not inherit a cooldown's worth of deferral."""
+    cc = _real_compressor()
+    _arm(cc)
+    cc._reset_session_compaction_state()
+    assert cc._estimate_rearm_after_commit is None
+
+
+def test_bind_session_state_disarms_guard():
+    cc = _real_compressor()
+    _arm(cc)
+    cc.bind_session_state(None, "another-session")
+    assert cc._estimate_rearm_after_commit is None
+
+
+def test_model_switch_disarms_guard():
+    """The floor was measured against the previous runtime's rough estimate."""
+    cc = _real_compressor()
+    _arm(cc)
+    cc.update_model("other/model", 100_000)
+    assert cc._estimate_rearm_after_commit is None
 
 
 def test_lock_skip_noop_does_not_arm_guard():
