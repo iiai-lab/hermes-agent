@@ -10,6 +10,7 @@ keep reading/patching ``kanban_db_dispatch.check_respawn_guard``.
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 import time
@@ -43,6 +44,46 @@ _RESPAWN_GUARD_PR_URL_RE = re.compile(
     r"https?://github\.com/[^/\s]+/[^/\s]+/pull/\d+",
     re.IGNORECASE,
 )
+
+
+# Longest wait a provider-stated reset may impose on a rate-limited card (weekly windows + slack).
+_RATE_LIMIT_RESET_MAX_WAIT = 8 * 86400
+
+
+def _rate_limit_reset_epoch(
+    conn: sqlite3.Connection, task_id: str, run: Any, ended_at: float,
+) -> Optional[float]:
+    """Reset instant stated in a rate-limited run's own record, or None when none is readable.
+
+    Reads the run's ``error`` / ``summary`` / ``metadata`` and the worker's ``last_output`` in
+    that run's ``worker_result`` / ``rate_limited`` events. Durations are anchored at the run's
+    ``ended_at`` so re-reading on every tick never moves the deadline."""
+    from agent.retry_utils import reset_epoch_from_message
+
+    texts = [run["error"] or "", run["summary"] or "", run["metadata"] or ""]
+    try:
+        texts.extend(
+            r[0] or "" for r in conn.execute(
+                "SELECT payload FROM task_events WHERE task_id = ? AND run_id = ? "
+                "AND kind IN ('worker_result', 'rate_limited') ORDER BY id DESC LIMIT 4",
+                (task_id, run["id"]),
+            )
+        )
+    except sqlite3.Error:
+        pass
+    for text in texts:
+        # Payloads / metadata are JSON: read their string values so escaped text ("\\u91cd…") counts.
+        if text.lstrip().startswith("{"):
+            try:
+                decoded = json.loads(text)
+                if isinstance(decoded, dict):
+                    text = " ".join(str(v) for v in decoded.values() if isinstance(v, str)) or text
+            except ValueError:
+                pass
+        reset_at = reset_epoch_from_message(text, seen_at=ended_at)
+        if reset_at is not None:
+            return reset_at
+    return None
 
 
 def check_respawn_guard(
@@ -87,7 +128,7 @@ def check_respawn_guard(
     #    forever, spaced, and reaches neither the breaker nor blocker_auth.
     rl_cooldown = _kb._resolve_rate_limit_cooldown_seconds()
     latest_run = conn.execute(
-        "SELECT outcome, ended_at, metadata, error FROM task_runs "
+        "SELECT id, outcome, ended_at, metadata, error, summary FROM task_runs "
         "WHERE task_id = ? AND ended_at IS NOT NULL "
         "ORDER BY ended_at DESC, id DESC LIMIT 1",  # runs end on whole seconds: the later insert wins a tie
         (task_id,),
@@ -103,8 +144,16 @@ def check_respawn_guard(
             # the stamped rate-limit text doesn't re-trap the task.
             return None
         ended_at = _kb._to_epoch(latest_run["ended_at"])
-        if ended_at is not None and (now - ended_at) < rl_cooldown:
-            return "rate_limit_cooldown"
+        if ended_at is not None:
+            # Wait until the provider's own stated reset when the run recorded one
+            # (Z.AI 1308 "…将在 <date> 重置", "resets at …", "retry after …"), capped at
+            # _RATE_LIMIT_RESET_MAX_WAIT; otherwise the flat cooldown as before.
+            deadline = ended_at + rl_cooldown
+            reset_at = _rate_limit_reset_epoch(conn, task_id, latest_run, ended_at)
+            if reset_at is not None:
+                deadline = max(deadline, min(reset_at, ended_at + _RATE_LIMIT_RESET_MAX_WAIT))
+            if now < deadline:
+                return "rate_limit_cooldown"
         # Cooldown elapsed — return early so blocker_auth doesn't catch the
         # stamped rate-limit text; this path intentionally retries forever
         # (spaced by the cooldown) until quota returns or a real run supersedes it.

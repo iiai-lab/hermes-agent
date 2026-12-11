@@ -183,6 +183,10 @@ _RATE_LIMIT_PATTERNS = (
     "tokens per minute", "requests per day", "try again in", "please retry after",
     *_RESOURCE_EXHAUSTED_PATTERNS, "rate increased too quickly", "throttlingexception", "too many concurrent requests",
     "servicequotaexceededexception", "throttling",
+    # Z.AI GLM Coding Plan (code 1308) as Claude Code / the Anthropic-compatible route word it:
+    # "Server is temporarily limiting requests (not your usage limit) · [1308][已达到 5 小时的使用上限。
+    # 您的限额将在 <date> 重置。]" — a periodic window that reopens at the stated time, never billing.
+    "temporarily limiting requests", "使用上限", "限额将在",
 )
 
 # Server busy, credential fine: back off on the same key, never rotate. Z.AI/
@@ -204,6 +208,8 @@ _USAGE_LIMIT_PATTERNS = ("usage limit", "quota", "limit exceeded", "key limit ex
 _USAGE_LIMIT_TRANSIENT_SIGNALS = (
     "try again", "retry", "resets at", "reset in", "resets in", "reset after", "available in",
     "wait", "requests remaining", "periodic", "window", "per minute", "per second",
+    # Z.AI 1308: "temporarily limiting requests (not your usage limit)" / "…将在 <date> 重置".
+    "temporarily limiting", "not your usage limit", "重置", "恢复",
 )
 
 # 413 detected from message text (proxies embed the status or re-wrap

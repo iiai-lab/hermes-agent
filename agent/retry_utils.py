@@ -92,6 +92,31 @@ _RETRY_AFTER_SECONDS_RE = re.compile(r"retry\s+(?:after\s+)?(\d+(?:\.\d+)?)\s*(?
 _RESETS_IN_SECONDS_FIELD_RE = re.compile(r"resets_in_seconds\W{1,4}(\d+(?:\.\d+)?)", re.IGNORECASE)
 
 
+# Z.AI / Zhipu (GLM Coding Plan code 1308) state the reopening instant in Chinese with no zone:
+# "您的限额将在 2026-12-11 18:07:23 重置", "将于 … 恢复", "重置于 …". The clock is Beijing time (UTC+8).
+_CN_RESET_TZ = timezone(timedelta(hours=8))
+_CN_RESET_AT_RE = re.compile(
+    r"(?:将在|将于|重置于|恢复于)\s*(\d{4})-(\d{1,2})-(\d{1,2})[\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?"
+)
+
+
+def cn_reset_epoch(message: str) -> Optional[float]:
+    """Epoch of the instant a Z.AI Chinese reset sentence names (read as UTC+8), or None."""
+    m = _CN_RESET_AT_RE.search(message or "")
+    if m is None:
+        return None
+    year, month, day, hour, minute, second = (int(g or 0) for g in m.groups())
+    try:
+        return datetime(year, month, day, hour, minute, second, tzinfo=_CN_RESET_TZ).timestamp()
+    except ValueError:
+        return None
+
+
+def _cn_reset_at_seconds(m: re.Match[str]) -> Optional[float]:
+    epoch = cn_reset_epoch(m.group(0))
+    return None if epoch is None else max(0.0, epoch - time.time())
+
+
 def _quota_reset_seconds(m: re.Match[str]) -> float:
     value = float(m.group(1))
     return value / 1000.0 if m.group(2).lower() == "ms" else value
@@ -142,7 +167,11 @@ RETRY_DELAY_PATTERNS = (
     (_RESETS_IN_SECONDS_FIELD_RE, lambda m: float(m.group(1))),
     (_RESETS_IN_RE, _resets_in_seconds),
     (_RESETS_AT_RE, _resets_at_seconds),
+    (_CN_RESET_AT_RE, _cn_reset_at_seconds),
 )
+# Grammars that name an instant (not a duration): their seconds are measured from NOW, so an
+# absolute deadline is now + seconds; a duration is measured from when the error was seen.
+_ABSOLUTE_RESET_PATTERNS = (_RESETS_AT_RE, _CN_RESET_AT_RE)
 
 
 def format_reset_window(seconds: float) -> str:
@@ -160,6 +189,24 @@ def reset_delay_from_message(message: str) -> Optional[float]:
         for m in pattern.finditer(message):
             if (seconds := to_seconds(m)) is not None:
                 return seconds
+    return None
+
+
+def reset_epoch_from_message(message: str, *, seen_at: float) -> Optional[float]:
+    """Epoch at which a quota window reopens, from free-text provider error ``message``, or None.
+
+    Same grammars and precedence as :func:`reset_delay_from_message`, but anchored: a duration
+    ("resets in 5h", "retry after 30s") counts from ``seen_at`` (when the error was recorded), so
+    re-reading an old message later does not push the deadline forward; an instant ("resets at
+    2026-12-04T03:00Z", "将在 2026-12-11 18:07:23 重置") is that instant."""
+    if not message:
+        return None
+    for pattern, to_seconds in RETRY_DELAY_PATTERNS:
+        for m in pattern.finditer(message):
+            if (seconds := to_seconds(m)) is not None:
+                if pattern in _ABSOLUTE_RESET_PATTERNS:
+                    return time.time() + seconds
+                return seen_at + seconds
     return None
 
 
