@@ -3,11 +3,14 @@
 A quota/auth ``tasks.last_failure_error`` stamp left by an older run must not park a card a newer
 run superseded (#119070; live write-up shimpeiws/hermes-setup#545), and clearing the stamp stays
 the operator's retry. Cooldown order, the ``crashed`` exclusion and the curated pattern live in
-``test_kanban_db.py``.
+``test_kanban_db.py``. The ``active_pr`` lift rules live here too: an explicit resumption after
+the newest PR comment (an operator ``unblock_task``, or the scheduled park's own deadline wake)
+lifts the guard, a crash/reclaim does not, and a newer PR comment re-arms it.
 """
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import pytest
@@ -15,6 +18,7 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli import kanban_db_schedule as kbs
 
 
 @pytest.fixture
@@ -107,5 +111,115 @@ def test_respawn_guard_cleared_stamp_lets_operator_retry(kanban_home):
         assert kbd.check_respawn_guard(conn, tid) == "blocker_auth"
 
         assert kb.unblock_task(conn, tid)
+        assert kb.get_task(conn, tid).status == "ready"
+        assert kbd.check_respawn_guard(conn, tid) is None
+
+
+_PR_COMMENT = "Opened https://github.com/example/repo/pull/44 for review."
+
+
+def _backdate_comments(conn, tid, seconds=60):
+    """Second-granularity timestamps: put the PR comment before the resumption
+    event that follows it in the same test."""
+    with kb.write_txn(conn):
+        conn.execute(
+            "UPDATE task_comments SET created_at = created_at - ? WHERE task_id = ?",
+            (seconds, tid),
+        )
+
+
+def _park_blocked(conn, tid):
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status='blocked' WHERE id=?", (tid,))
+
+
+def test_active_pr_guard_lifts_for_operator_unblock(kanban_home):
+    """An operator ``unblock_task`` after a PR-URL comment lifts ``active_pr``.
+
+    The unblock is an explicit "run it again" — the same intent check 3
+    (``recent_success``) already honours — so the card must not sit silently
+    held up to 24h: the unblock itself reports success, and from the operator's
+    seat the guard would look like it silently undid it.
+    """
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="unblocked after PR", assignee="dev")
+        kb.add_comment(conn, tid, author="dev", body=_PR_COMMENT)
+        _backdate_comments(conn, tid)
+        _park_blocked(conn, tid)
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+
+        assert kb.unblock_task(conn, tid)
+        assert kb.get_task(conn, tid).status == "ready"
+        assert kbd.check_respawn_guard(conn, tid) is None
+
+
+def test_active_pr_guard_survives_crash_and_reclaim(kanban_home):
+    """A crash or a manual reclaim after the PR comment is no one's decision to
+    re-run: ``active_pr`` holds, unlike an unblock or a scheduled wake."""
+    with kbc.connect() as conn:
+        crash_id = kb.create_task(conn, title="crashed after PR", assignee="dev")
+        kb.add_comment(conn, crash_id, author="dev", body=_PR_COMMENT)
+        _seed_ended_run(conn, crash_id, outcome="crashed")
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET status='ready', current_run_id=NULL, "
+                "claim_lock=NULL, claim_expires=NULL, worker_pid=NULL WHERE id=?",
+                (crash_id,),
+            )
+        assert kbd.check_respawn_guard(conn, crash_id) == "active_pr"
+
+        reclaim_id = kb.create_task(conn, title="reclaimed after PR", assignee="dev")
+        kb.add_comment(conn, reclaim_id, author="dev", body=_PR_COMMENT)
+        assert kb.claim_task(conn, reclaim_id) is not None
+        assert kb.reclaim_task(conn, reclaim_id, reason="manual reclaim")
+        assert kbd.check_respawn_guard(conn, reclaim_id) == "active_pr"
+
+
+def test_active_pr_guard_rearms_on_newer_pr_comment_after_unblock(kanban_home):
+    """The NEWEST PR comment is the criterion: one posted after the unblock
+    re-arms ``active_pr``, and a same-second tie keeps the guard (the
+    existing strictly-after rule, fail closed)."""
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="re-PRed after unblock", assignee="dev")
+        kb.add_comment(conn, tid, author="dev", body=_PR_COMMENT)
+        _backdate_comments(conn, tid)
+        _park_blocked(conn, tid)
+        assert kb.unblock_task(conn, tid)
+
+        kb.add_comment(
+            conn, tid, author="closer",
+            body="Reopened https://github.com/example/repo/pull/45",
+        )
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+
+        # Pull the newest comment down to the unblock event's second: a tie is
+        # not strictly after, so the guard stays.
+        unblocked_at = conn.execute(
+            "SELECT created_at FROM task_events WHERE task_id=? AND kind='unblocked'",
+            (tid,),
+        ).fetchone()[0]
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE task_comments SET created_at=? WHERE task_id=? AND rowid=("
+                "SELECT MAX(rowid) FROM task_comments WHERE task_id=?)",
+                (unblocked_at, tid, tid),
+            )
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+
+
+def test_active_pr_guard_lifts_for_scheduled_wake(kanban_home):
+    """The worker's own scheduled park waking at its deadline is a deliberate
+    resumption (the worker wrote the timer itself), so it lifts ``active_pr``
+    like an operator unblock — not a blind restart."""
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="scheduled wake after PR", assignee="dev")
+        kb.add_comment(conn, tid, author="dev", body=_PR_COMMENT)
+        _backdate_comments(conn, tid)
+        assert kb.schedule_task(conn, tid, until="2000-01-01T00:00:00Z")
+        assert kb.get_task(conn, tid).status == "scheduled"
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+
+        with kb.write_txn(conn):
+            assert kbs.wake_due_scheduled(conn, int(time.time())) == 1
         assert kb.get_task(conn, tid).status == "ready"
         assert kbd.check_respawn_guard(conn, tid) is None
