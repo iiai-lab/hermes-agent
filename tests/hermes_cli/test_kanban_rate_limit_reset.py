@@ -115,6 +115,20 @@ def test_guard_waits_until_the_stated_reset(kanban_home, monkeypatch):
         assert kbd.check_respawn_guard(conn, tid) is None
 
 
+def test_guard_releases_once_the_stated_reset_has_passed_with_a_running_clock(kanban_home, monkeypatch):
+    """A real clock moves between the guard's own read and the reset parser's: a passed instant
+    must not become a deadline that trails "now" until the 8-day cap."""
+    import hermes_cli.kanban_db as _kb
+
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "300")
+    ended = int(RESET_EPOCH) - 2 * 3600
+    with kbc.connect() as conn:
+        tid = _seed_rate_limited_run(conn, ended_at=ended, last_output=CLAUDE_CODE_1308)
+        ticks = iter(RESET_EPOCH + 3600 + 0.25 * i for i in range(1000))
+        monkeypatch.setattr(_kb.time, "time", lambda: next(ticks))
+        assert kbd.check_respawn_guard(conn, tid) is None
+
+
 def test_guard_without_a_readable_reset_keeps_the_flat_cooldown(kanban_home, monkeypatch):
     import hermes_cli.kanban_db as _kb
 

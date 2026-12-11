@@ -205,7 +205,9 @@ def reset_epoch_from_message(message: str, *, seen_at: float) -> Optional[float]
         for m in pattern.finditer(message):
             if (seconds := to_seconds(m)) is not None:
                 if pattern in _ABSOLUTE_RESET_PATTERNS:
-                    return time.time() + seconds
+                    # An instant already behind us (seconds clamped to 0) has reopened: anchor it at
+                    # seen_at so the caller's deadline stops instead of trailing "now" on every read.
+                    return time.time() + seconds if seconds > 0 else seen_at
                 return seen_at + seconds
     return None
 
