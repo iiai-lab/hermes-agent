@@ -3132,10 +3132,10 @@ class ContextCompressor(
         reset/end/rebind, model recalibration) is a reclamation or a fresh
         start, so the over-threshold no-op dedup key must not survive it —
         otherwise an identical lockout after a full compaction (rearm back
-        at 0) would be silent (#101889).
+        at 0) would be silent (#101889). Also disarms turn_preflight's estimate re-arm guard.
         """
         self._proactive_prune_rearm_tokens = self._proactive_prune_cold_credit = 0
-        self._last_reclaim_block_warn = None
+        self._last_reclaim_block_warn = self._estimate_rearm_after_commit = None
 
     def _billed_basis_over_threshold(self, current_tokens: int | None) -> bool:
         """Whether a provider-billed reading says the session is over threshold.
