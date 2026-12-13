@@ -22,7 +22,7 @@ from hermes_constants import (
 from agent.model_metadata import CHARS_PER_TOKEN
 from agent.runtime_cwd import resolve_agent_cwd
 from agent.skill_utils import (
-    EXCLUDED_SKILL_DIRS, SKILL_PROMPT_DESC_LIMIT, SKILL_SUPPORT_DIRS,
+    ESSENTIAL_SKILLS, EXCLUDED_SKILL_DIRS, SKILL_PROMPT_DESC_LIMIT, SKILL_SUPPORT_DIRS,
     TIER_LOCAL, clip_skill_description, extract_skill_conditions, extract_skill_description,
     get_disabled_skill_names, get_index_excluded_skill_names, get_skill_index_group_mode,
     get_skill_desc_limit, get_skill_search_roots,
@@ -1315,12 +1315,13 @@ def _label_visible_entries(visible_entries: list[dict], skills_by_category: dict
 
 
 def _index_exclude_matches(entry: dict, excluded: set[str]) -> bool:
-    """True when ``skills.index_exclude`` names this copy by declared name, directory name,
-    ``load_name`` or root-relative directory path. The path forms let a backup copy be omitted
-    without naming — and thus omitting — the formal skill that shares its declared name."""
-    rel_dir = entry.get("relative_path") or ""
-    keys = {str(entry.get("name") or ""), str(entry.get("skill_name") or ""),
-            entry.get("load_name"), rel_dir, rel_dir.rsplit("/", 1)[-1]}
+    """True when ``skills.index_exclude`` names this copy by declared name, ``load_name`` or
+    root-relative directory path. The path form lets a backup copy be omitted without naming —
+    and thus omitting — the formal skill that shares its declared name. The essential
+    ``hermes-agent`` skill never matches, even by its full path."""
+    if str(entry.get("name") or "") in ESSENTIAL_SKILLS or entry.get("load_name") in ESSENTIAL_SKILLS:
+        return False
+    keys = {str(entry.get("name") or ""), entry.get("load_name"), entry.get("relative_path")} - {"", None}
     return bool(keys & excluded)
 
 
@@ -1333,16 +1334,27 @@ def _read_group_description(root: Path, category: str) -> str:
     group carries one description instead of one per skill."""
     if not category or category == "plugin":
         return ""
-    parts = [p for p in category.split("/") if p not in ("", ".", "..")]
+    parts = [p for p in category.replace("\\", "/").split("/") if p not in ("", ".", "..") and ":" not in p]
     candidates = [root.joinpath(*parts[:depth]) / "DESCRIPTION.md" for depth in range(len(parts), 0, -1)]
     if category == "general":
         candidates.append(root / "DESCRIPTION.md")
+    resolved_root = root.resolve()
     for path in candidates:
         try:
-            if not path.is_file():
+            if not path.is_file() or not path.resolve().is_relative_to(resolved_root):
                 continue
-            frontmatter, _ = parse_frontmatter(path.read_text(encoding="utf-8-sig"))
+            raw = path.read_text(encoding="utf-8-sig")
+            if not raw.endswith("\n"):
+                raw += "\n"  # a frontmatter-only file must still close its --- fence
+            frontmatter, body = parse_frontmatter(raw)
             desc = extract_skill_description(frontmatter, limit=_GROUP_DESC_LIMIT)
+            if not desc:  # plain-text DESCRIPTION.md (no frontmatter): first non-heading paragraph
+                for para in body.replace("\r\n", "\n").split("\n\n"):
+                    text = " ".join(line.strip() for line in para.splitlines() if not line.lstrip().startswith("#"))
+                    text = " ".join(text.split())
+                    if text:
+                        desc = clip_skill_description(text, limit=_GROUP_DESC_LIMIT)
+                        break
         except Exception:
             logger.debug("Could not read skill category description %s", path, exc_info=True)
             continue
@@ -1358,8 +1370,9 @@ def _prefix_groups(names: list[str]) -> dict[str, list[str]]:
     bare suffix. A path-like load name (``shared-agent-memory/.skill-…``) never folds."""
     groups: dict[str, list[str]] = {}
     for name in names:
-        head, sep, _tail = name.partition("-")
-        if sep and not name.startswith(".") and "/" not in name and ":" not in name:
+        head, sep, tail = name.partition("-")
+        if (sep and head and tail and not name.startswith(".")
+                and not any(ch.isspace() or ch in "[],/:" for ch in name)):
             groups.setdefault(head + "-", []).append(name)
     return {
         prefix: sorted({n[len(prefix):] for n in members})
@@ -1414,14 +1427,11 @@ def _render_skills_index(
         rows: dict[str, str] = {}
         for name, desc in sorted(entries, key=lambda x: x[0]):  # stable: first entry per name wins
             rows.setdefault(name, desc)
-        if group_mode:
+        if group_mode and len(rows) > 1:
             group_desc = (group_descriptions or {}).get(category, "")
-            if group_desc:
-                index_lines.append(f"  {category} — {group_desc} [names only]: {', '.join(sorted(rows))}")
-                continue
             folded = _prefix_groups(sorted(rows))
             if folded:
-                index_lines.append(f"  {category}:")
+                index_lines.append(f"  {category} — {group_desc}:" if group_desc else f"  {category}:")
                 folded_names = {f"{prefix}{suffix}" for prefix, suffixes in folded.items() for suffix in suffixes}
                 for prefix in sorted(folded):
                     index_lines.append(
@@ -1431,9 +1441,11 @@ def _render_skills_index(
                 if rest:
                     index_lines.append(f"    [names only]: {', '.join(rest)}")
                 continue
-            if len(rows) > 1:
-                index_lines.append(f"  {category} [names only]: {', '.join(sorted(rows))}")
+            if group_desc:
+                index_lines.append(f"  {category} — {group_desc} [names only]: {', '.join(sorted(rows))}")
                 continue
+            index_lines.append(f"  {category} [names only]: {', '.join(sorted(rows))}")
+            continue
         # A one-skill category is a single top-level row: its header would only repeat what the row
         # says (a skill at the top of the tree is its own category, so the name printed twice).
         indent = "  " if len(rows) == 1 else "    "
@@ -1553,9 +1565,13 @@ def _build_skills_system_prompt_inner(
         # namespaced (plugin:skill) so they cannot collide with on-disk load_names.
         listed = {name for entries in skills_by_category.values() for name, _ in entries}
         for name, desc in plugin_rows:
-            if name not in listed and name not in indexed_excluded:
-                listed.add(name)
-                skills_by_category.setdefault("plugin", []).append((name, desc))
+            if name in listed:
+                continue
+            if name in indexed_excluded:
+                omitted_count += 1
+                continue
+            listed.add(name)
+            skills_by_category.setdefault("plugin", []).append((name, desc))
     if snapshot is None:  # persist for fast cold-start reuse (best-effort)
         try:
             atomic_json_write(_skills_prompt_snapshot_path(), {
@@ -1574,7 +1590,7 @@ def _build_skills_system_prompt_inner(
         group_descriptions = {}
         category_roots: dict[str, list[Path]] = {}
         for entry in visible_entries:
-            if entry["load_name"]:
+            if entry["load_name"] and not _index_exclude_matches(entry, indexed_excluded):
                 category_roots.setdefault(entry.get("category") or "general", []).append(entry["root"])
         for category, roots in category_roots.items():
             for root in dict.fromkeys(roots):

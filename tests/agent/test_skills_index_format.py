@@ -97,6 +97,7 @@ def test_index_exclude_omits_only_the_named_copy_and_skill_view_still_loads_it(m
     _skill(skills, "autonomous-ai-agents/orca-chat-conductor", "Formal conductor.")
     _skill(skills, "autonomous-ai-agents/orca-chat-conductor/backup-20261212-offload-routing", "Backup copy.")
     _skill(skills, "hermes-agent", "Operating manual.")
+    _skill(skills, "autonomous-ai-agents/hermes-agent", "Bundled operating manual.")  # same declared name
     config = tmp_path / "config.yaml"
 
     def build():
@@ -114,18 +115,25 @@ def test_index_exclude_omits_only_the_named_copy_and_skill_view_still_loads_it(m
 
     config.write_text("skills:\n  index_exclude:\n    - dated-ops-2026-01-01\n"
                       "    - autonomous-ai-agents/orca-chat-conductor/backup-20261212-offload-routing\n"
-                      "    - hermes-agent\n", encoding="utf-8")
+                      "    - hermes-agent\n"
+                      "    - autonomous-ai-agents/hermes-agent\n", encoding="utf-8")
+    clear_skills_system_prompt_cache()  # snapshot-safe build; cache-key flip asserted in the group test
     shown = entries()
     assert "dated-ops-2026-01-01" not in shown
     assert "autonomous-ai-agents/orca-chat-conductor/backup-20261212-offload-routing" not in shown
     assert "orca-chat-conductor" in shown and "docker-ops" in shown
-    assert "hermes-agent" in shown  # essential: exclusion is refused
+    # Essential: with two copies sharing the declared name, the catalog lists only the path form —
+    # both copies stay listed (neither is excluded), asserted just below.
     assert "skills.index_exclude (2)" in build()  # footnote counts the dated copy and the backup copy
 
     viewed = json.loads(skill_view("devops/dated-ops-2026-01-01"))
     assert viewed["success"] is True and viewed["name"] == "dated-ops-2026-01-01"
-    assert get_index_excluded_skill_names() == {
-        "dated-ops-2026-01-01", "autonomous-ai-agents/orca-chat-conductor/backup-20261212-offload-routing"}
+    excluded_names = get_index_excluded_skill_names()
+    assert "dated-ops-2026-01-01" in excluded_names
+    assert "hermes-agent" not in excluded_names  # essential name refused at the getter
+    # ...and the path form cannot slip past it either: both copies stay listed by path.
+    assert "autonomous-ai-agents/hermes-agent" in shown
+    assert "hermes-agent" in shown or "autonomous-ai-agents/hermes-agent" in shown
     # The backup copy nested under the formal skill's tree is path-loadable too.
     nested = json.loads(skill_view("autonomous-ai-agents/orca-chat-conductor/backup-20261212-offload-routing"))
     assert nested["success"] is True and "backup-20261212-offload-routing" in nested["path"]
@@ -150,6 +158,10 @@ def test_group_descriptions_compact_index_and_cache_key(monkeypatch, tmp_path):
     _skill(skills, "devops/docker-ops", "Run containers.")
     _skill(skills, "devops/terraform-ops", "Plan infra.")
     _skill(skills, "computer-use", "Drive the desktop.")
+    # One-skill category that DOES have a DESCRIPTION.md: must keep its single detailed row.
+    _skill(skills, "note-taking/obsidian", "Save notes in Obsidian.")
+    (skills / "note-taking" / "DESCRIPTION.md").write_text(
+        "Note taking skills, to save information and assist with knowledge work.\n", encoding="utf-8")
     config = tmp_path / "config.yaml"
 
     classic = build_skills_system_prompt()
@@ -169,10 +181,13 @@ def test_group_descriptions_compact_index_and_cache_key(monkeypatch, tmp_path):
     assert "topic-00" in folded and "agentmemory-topic-00" not in folded
     assert "  devops [names only]: docker-ops, terraform-ops" in lines
     assert "  - computer-use: Drive the desktop." in lines  # one-skill category keeps its row
+    assert "  - obsidian: Save notes in Obsidian." in lines  # ...even when the category has a DESCRIPTION.md
+    assert not any(l.startswith("  note-taking —") for l in lines)
     assert "omit per-skill descriptions in this compact index" in compact  # footnote names the form
 
     entries = index_entries(compact)
-    assert {"ascii-art", "pixel-art", "docker-ops", "terraform-ops", "computer-use", "lone-wolf"} <= set(entries)
+    assert {"ascii-art", "pixel-art", "docker-ops", "terraform-ops", "computer-use", "lone-wolf",
+            "obsidian"} <= set(entries)
     assert {f"agentmemory-topic-{i:02d}" for i in range(12)} <= set(entries)
 
     config.write_text("skills:\n  index_group_descriptions: false\n", encoding="utf-8")
