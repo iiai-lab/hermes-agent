@@ -28,6 +28,7 @@ Design notes
 
 from __future__ import annotations
 
+import ntpath
 import os
 import re
 import shlex
@@ -35,6 +36,7 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from pathlib import Path
 
 # Short timeouts: schtasks occasionally wedges and we don't want to hang forever.
@@ -195,6 +197,43 @@ def get_startup_entry_path() -> Path:
 # Script rendering
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Packaged (MSIX) payload resolution
+# ---------------------------------------------------------------------------
+
+_FULL_NAME_FIELDS = 5
+
+
+def _path_casefold_parts(path: str) -> list[str]:
+    drive, rest = ntpath.splitdrive(ntpath.normpath(path))
+    return [drive.casefold(), *(part.casefold() for part in rest.split("\\") if part)]
+
+
+def _is_package_full_name(name: str) -> bool:
+    fields = name.split("_")
+    return len(fields) == _FULL_NAME_FIELDS and all(fields[i] for i in (0, 1, 2, 4))
+
+
+def _package_full_name(path: str, environ: Mapping[str, str]) -> str | None:
+    """Package full name when ``path`` lies inside ``WindowsApps\\<full name>``, else ``None``."""
+    parts = _path_casefold_parts(path)
+    roots = [_path_casefold_parts(ntpath.join(environ[key], "WindowsApps"))
+             for key in ("ProgramW6432", "ProgramFiles") if environ.get(key)]
+    if len(parts) > 2 and parts[1] == "windowsapps" and parts[0]:
+        roots.append(parts[:2])
+    for root in roots:
+        if len(parts) > len(root) + 1 and parts[:len(root)] == root:
+            name = ntpath.normpath(path).split("\\")[len(root)]
+            return name if _is_package_full_name(name) else None
+    return None
+
+
+def _packaged_package_name(python_exe_path: str) -> str | None:
+    """Package ``Name`` (first field of the full name) for a packaged interpreter, else ``None``."""
+    full_name = _package_full_name(python_exe_path, os.environ)
+    return full_name.split("_", 1)[0] if full_name else None
+
+
 def _build_gateway_cmd_script(
     python_path: str,
     working_dir: str,
@@ -211,18 +250,37 @@ def _build_gateway_cmd_script(
     We intentionally do NOT inline PATH overrides here — cmd.exe inherits
     the per-user PATH the Scheduled Task was created with, and forcibly
     rewriting PATH tends to break Homebrew/nvm-style installations.
+
+    A packaged (MSIX) interpreter resolves its payload at launch instead:
+    a Store update replaces the versioned folder, so baking it in would
+    break sign-in auto-start until the next repair.
     """
+    package_name = _packaged_package_name(python_path)
     lines = ["@echo off", f"rem {_TASK_DESCRIPTION}"]
     lines.append(f"cd /d {_quote_cmd_script_arg(working_dir)}")
     lines.append(f'set "HERMES_HOME={hermes_home}"')
     lines.append('set "PYTHONIOENCODING=utf-8"')
     lines.append('set "HERMES_GATEWAY_DETACHED=1"')
-    # VIRTUAL_ENV lets the gateway's own python detection find the venv
-    # if someone imports hermes_constants-based logic during startup.
-    venv_dir = str(Path(python_path).resolve().parent.parent)
-    lines.append(f'set "VIRTUAL_ENV={venv_dir}"')
-
-    prog_args = [python_path, "-m", "hermes_cli.main"]
+    if package_name:
+        lines += [
+            'set "APPX_LOC="',
+            f'for /f "usebackq delims=" %%I in (`powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "(Get-AppxPackage {package_name} | Select-Object -First 1).InstallLocation"`) do set "APPX_LOC=%%I"',
+            'if exist "%APPX_LOC%\\app\\resources\\agent-payload\\hermes-agent" goto :payload_ok',
+            "exit /b 0",
+            ":payload_ok",
+            'set "VIRTUAL_ENV=%APPX_LOC%\\app\\resources\\agent-payload\\tools"',
+            'set "PYTHONPATH=%APPX_LOC%\\app\\resources\\agent-payload\\hermes-agent;%PYTHONPATH%"',
+        ]
+        prog_args = [
+            r"%APPX_LOC%\app\resources\agent-payload\tools\Scripts\python.exe",
+            "-m", "hermes_cli.main",
+        ]
+    else:
+        # VIRTUAL_ENV lets the gateway's own python detection find the venv
+        # if someone imports hermes_constants-based logic during startup.
+        venv_dir = str(Path(python_path).resolve().parent.parent)
+        lines.append(f'set "VIRTUAL_ENV={venv_dir}"')
+        prog_args = [python_path, "-m", "hermes_cli.main"]
     if profile_arg:
         prog_args.extend(profile_arg.split())
     prog_args.extend(["gateway", "run", "--replace"])
