@@ -13,6 +13,7 @@ from hermes_cli import gateway_windows
 from hermes_cli.gateway_runtime_service_identity import _vbs_identity
 from hermes_cli.gateway_windows_store import AliasUnavailable
 from tests.hermes_cli.gateway_windows_store.packaged import (
+    FULL_NAME,
     PER_PACKAGE,
     PYTHON,
     SHARED,
@@ -33,17 +34,36 @@ def test_the_sign_in_launchers_run_the_package_alias(store, monkeypatch, found):
 
     assert _vbs_identity("\r\n".join(lines))[1] == [expected, "--profile", "work", "gateway", "run"]
     assert f"{expected} --profile work gateway run" in cmd.splitlines()
-    # Same env block and the same waiting / exit-code lines as the Python launcher: only the program differs.
+    # Same env block and the same waiting / exit-code lines as the Python launcher, plus the
+    # launch-time package resolution: only the program and the payload source differ.
     as_unpackaged(monkeypatch)
     python_lines = vbs_lines(store.home, "--profile work")
-    # One more line, right before the Run line: the launcher ends quietly once the alias is gone.
+    # The alias guard sits right before the Run line in both shapes; the launcher ends quietly
+    # once the alias is gone.
     guard = f'If Not CreateObject("Scripting.FileSystemObject").FileExists("{expected}") Then WScript.Quit 0'
-    assert lines.index(guard) == python_lines.index(next(line for line in python_lines if line.startswith("code = sh.Run(")))
-    lines.remove(guard)
-    differ = [line for line, python_line in zip(lines, python_lines) if line != python_line]
-    assert len(lines) == len(python_lines) and len(differ) == 1 and differ[0].startswith("code = sh.Run(")
+    run_line = next(line for line in lines if line.startswith("code = sh.Run("))
+    assert lines.index(guard) == lines.index(run_line) - 1
     # The .cmd twin checks the same file before it runs it.
     assert cmd.splitlines().index(f"if not exist {expected} exit /b 0") == len(cmd.splitlines()) - 3
+
+
+def test_a_packaged_launcher_resolves_its_payload_at_launch(store):
+    """A Store update replaces the versioned package folder: the launcher resolves the current
+    InstallLocation when it runs, so no version number is baked in (t_9fdf94d9 live shape)."""
+    store.present.add(PER_PACKAGE)
+    _script, cmd = settings(store.home, "--profile work"), gateway_windows._build_gateway_cmd_script(*settings(store.home, "--profile work"))
+    vbs = "\r\n".join(vbs_lines(store.home, "--profile work"))
+    package_name = FULL_NAME.split("_")[0]
+    assert "2026.7946" not in vbs and "2026.7946" not in cmd
+    assert FULL_NAME not in vbs and FULL_NAME not in cmd
+    assert f"Get-AppxPackage {package_name}" in vbs and f"Get-AppxPackage {package_name}" in cmd
+    assert "If Len(appxLoc) = 0 Then WScript.Quit 0" in vbs
+    assert 'If Not CreateObject("Scripting.FileSystemObject").FolderExists(payloadBase) Then WScript.Quit 0' in vbs
+    assert "exit /b 0" in cmd and "APPX_LOC" in cmd and "payloadBase" in vbs
+    # VIRTUAL_ENV / PYTHONPATH derive from the resolved payload, alias still the program.
+    assert 'env.Item("VIRTUAL_ENV") = payloadBase & "\\tools"' in vbs
+    assert 'env.Item("PYTHONPATH") = payloadBase & "\\hermes-agent;" & existing_pp' in vbs
+    assert _vbs_identity(vbs)[1] == [PER_PACKAGE, "--profile", "work", "gateway", "run"]
 
 
 def test_without_the_alias_no_launcher_is_rendered(store):

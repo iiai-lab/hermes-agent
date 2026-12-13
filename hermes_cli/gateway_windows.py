@@ -37,9 +37,11 @@ from hermes_cli._startup_fast import project_root_str
 from hermes_cli.gateway_windows_store import (
     AliasUnavailable,
     autostart_problem,
+    is_packaged_program,
     logon_program,
     task_launcher_script,
 )
+from hermes_platform.resolver.windows_package import package_full_name
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +85,12 @@ def _launcher_owned_exit_line(hermes_home: str) -> str:
 
 
 _GATEWAY_ENV = (("PYTHONIOENCODING", "utf-8"), ("HERMES_GATEWAY_DETACHED", "1"), ("HERMES_SUPERVISED_CHILD", "1"))
+
+
+def _packaged_package_name(python_exe_path: str) -> str | None:
+    """The package ``Name`` (first field of the full name) for a packaged interpreter, else ``None``."""
+    full_name = package_full_name(python_exe_path, os.environ)
+    return full_name.split("_", 1)[0] if full_name else None
 
 
 def _schtasks_encoding() -> str:
@@ -411,17 +419,33 @@ def _build_gateway_cmd_script(python_path: str, working_dir: str, hermes_home: s
     Homebrew/nvm-style installs), no ``start`` (extra wrapper process muddles lifecycle/status), no
     ``--replace`` (repeated /Run calls must be idempotent, not takeover loops)."""
     python_exe_path, venv_dir, extra_pythonpath = _resolve_detached_python(python_path)
-    pythonpath = ";".join([*_launcher_pythonpath_entries(extra_pythonpath), "%PYTHONPATH%"])
     program = logon_program(python_exe_path)
+    package_name = _packaged_package_name(python_exe_path) if is_packaged_program(python_exe_path) else None
     lines = [
         "@echo off",
         f"rem {_TASK_DESCRIPTION}",
         f"cd /d {_quote_cmd_script_arg(working_dir)}",
         f'set "HERMES_HOME={hermes_home}"',
         *[f'set "{k}={v}"' for k, v in _GATEWAY_ENV],
-        # VIRTUAL_ENV lets the gateway's own python detection find the venv.
-        f'set "VIRTUAL_ENV={_preserve_hermes_home_path(venv_dir)}"',
-        f'set "PYTHONPATH={pythonpath}"',
+    ]
+    if package_name:
+        lines += [
+            'set "APPX_LOC="',
+            f'for /f "usebackq delims=" %%I in (`powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "(Get-AppxPackage {package_name} | Select-Object -First 1).InstallLocation"`) do set "APPX_LOC=%%I"',
+            'if exist "%APPX_LOC%\\app\\resources\\agent-payload\\hermes-agent" goto :payload_ok',
+            "exit /b 0",
+            ":payload_ok",
+            'set "VIRTUAL_ENV=%APPX_LOC%\\app\\resources\\agent-payload\\tools"',
+            'set "PYTHONPATH=%APPX_LOC%\\app\\resources\\agent-payload\\hermes-agent;%PYTHONPATH%"',
+        ]
+    else:
+        pythonpath = ";".join([*_launcher_pythonpath_entries(extra_pythonpath), "%PYTHONPATH%"])
+        lines += [
+            # VIRTUAL_ENV lets the gateway's own python detection find the venv.
+            f'set "VIRTUAL_ENV={_preserve_hermes_home_path(venv_dir)}"',
+            f'set "PYTHONPATH={pythonpath}"',
+        ]
+    lines += [
         *program.cmd_guard(),
         " ".join(_quote_cmd_script_arg(a) for a in _gateway_run_argv(python_exe_path, profile_arg, program.argv)),
         "exit /b 0",
@@ -450,7 +474,7 @@ def _build_gateway_vbs_script(python_path: str, working_dir: str, hermes_home: s
     # list2cmdline gives CreateProcess-correct quoting for WScript.Shell.Run.
     program = logon_program(python_exe_path)
     command_line = subprocess.list2cmdline(_gateway_run_argv(python_exe_path, profile_arg, program.argv))
-    static_pythonpath = os.pathsep.join(_launcher_pythonpath_entries(extra_pythonpath))
+    package_name = _packaged_package_name(python_exe_path) if is_packaged_program(python_exe_path) else None
     q = _quote_vbs_string
     lines = [
         f"' {_TASK_DESCRIPTION}",
@@ -460,14 +484,37 @@ def _build_gateway_vbs_script(python_path: str, working_dir: str, hermes_home: s
         'Set env = sh.Environment("PROCESS")',
         f"env.Item({q('HERMES_HOME')}) = {q(hermes_home)}",
         *[f"env.Item({q(k)}) = {q(v)}" for k, v in _GATEWAY_ENV],
-        f"env.Item({q('VIRTUAL_ENV')}) = {q(_preserve_hermes_home_path(venv_dir))}",
-        # Mirror the cmd wrapper's ``PYTHONPATH=<static>;%PYTHONPATH%`` at runtime.
-        f"existing_pp = env.Item({q('PYTHONPATH')})",
-        "If Len(existing_pp) > 0 Then",
-        f"  env.Item({q('PYTHONPATH')}) = {q(static_pythonpath + os.pathsep)} & existing_pp",
-        "Else",
-        f"  env.Item({q('PYTHONPATH')}) = {q(static_pythonpath)}",
-        "End If",
+    ]
+    if package_name:
+        ps_command = f'(Get-AppxPackage {package_name} | Select-Object -First 1).InstallLocation'
+        lines += [
+            "Dim appxExec, appxLoc, payloadBase",
+            f'Set appxExec = sh.Exec("powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ""{ps_command}""")',
+            "appxLoc = Trim(appxExec.StdOut.ReadAll)",
+            'payloadBase = appxLoc & "\\app\\resources\\agent-payload"',
+            "If Len(appxLoc) = 0 Then WScript.Quit 0",
+            'If Not CreateObject("Scripting.FileSystemObject").FolderExists(payloadBase) Then WScript.Quit 0',
+            'env.Item("VIRTUAL_ENV") = payloadBase & "\\tools"',
+            f"existing_pp = env.Item({q('PYTHONPATH')})",
+            "If Len(existing_pp) > 0 Then",
+            f'  env.Item({q("PYTHONPATH")}) = payloadBase & "\\hermes-agent{os.pathsep}" & existing_pp',
+            "Else",
+            '  env.Item("PYTHONPATH") = payloadBase & "\\hermes-agent"',
+            "End If",
+        ]
+    else:
+        static_pythonpath = os.pathsep.join(_launcher_pythonpath_entries(extra_pythonpath))
+        lines += [
+            f"env.Item({q('VIRTUAL_ENV')}) = {q(_preserve_hermes_home_path(venv_dir))}",
+            # Mirror the cmd wrapper's ``PYTHONPATH=<static>;%PYTHONPATH%`` at runtime.
+            f"existing_pp = env.Item({q('PYTHONPATH')})",
+            "If Len(existing_pp) > 0 Then",
+            f"  env.Item({q('PYTHONPATH')}) = {q(static_pythonpath + os.pathsep)} & existing_pp",
+            "Else",
+            f"  env.Item({q('PYTHONPATH')}) = {q(static_pythonpath)}",
+            "End If",
+        ]
+    lines += [
         f"sh.CurrentDirectory = {q(working_dir)}",
         *program.vbs_guard(),
         # Window style 0 = hidden; bWaitOnReturn True: wscript lives as long as the gateway and exits

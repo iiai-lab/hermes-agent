@@ -61,7 +61,8 @@ def test_off_a_store_install_no_alias_path_is_accepted(store, monkeypatch):
 def test_the_identity_check_accepts_only_the_alias_check_for_the_program_it_runs(store):
     store.present.add(PER_PACKAGE)
     lines = vbs_lines(store.home)
-    guard = next(index for index, line in enumerate(lines) if line.startswith("If Not CreateObject"))
+    guard = next(index for index, line in enumerate(lines)
+                 if line.startswith("If Not CreateObject") and "FolderExists" not in line)
     assert _vbs_identity("\r\n".join(lines))[1][0] == PER_PACKAGE
     other = lines[:guard] + [lines[guard].replace(PER_PACKAGE, SHARED)] + lines[guard + 1:]
     with pytest.raises(Unverified) as refused:

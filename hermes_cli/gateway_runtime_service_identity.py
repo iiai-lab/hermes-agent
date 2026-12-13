@@ -368,6 +368,18 @@ _LAUNCHER_TAIL = ('existing_pp = env.Item("PYTHONPATH")', 'If Len(existing_pp) >
 # The waiting launcher (#146976) maps stop exits to 0 (the owned-exit line is shape-checked by
 # _vbs_identity) and quits with the gateway's code.
 _WAITING_LAUNCHER_TAIL = (*_LAUNCHER_TAIL, "If code = 78 Then code = 0", None, "WScript.Quit code")
+# A Store install's waiting launcher resolves the current package folder at launch (see
+# gateway_windows._packaged_package_name): the resolve block sits in place of the baked
+# VIRTUAL_ENV env line, then the same PYTHONPATH tail follows. Slots: None = a literal-bearing line
+# checked one by one in _vbs_identity.
+_PACKAGED_RESOLVE_TAIL = (
+    "Dim appxExec, appxLoc, payloadBase", None, "appxLoc = Trim(appxExec.StdOut.ReadAll)",
+    'payloadBase = appxLoc & "\\app\\resources\\agent-payload"',
+    "If Len(appxLoc) = 0 Then WScript.Quit 0",
+    'If Not CreateObject("Scripting.FileSystemObject").FolderExists(payloadBase) Then WScript.Quit 0',
+    'env.Item("VIRTUAL_ENV") = payloadBase & "\\tools"',
+)
+_PACKAGED_WAITING_TAIL = (*_PACKAGED_RESOLVE_TAIL, *_WAITING_LAUNCHER_TAIL)
 
 
 def launcher_pid_file(hermes_home: str) -> str:
@@ -387,9 +399,12 @@ def launcher_alias_guard(program: str) -> str:
     return f'If Not CreateObject("Scripting.FileSystemObject").FileExists("{quoted}") Then WScript.Quit 0'
 
 
-def _tail_mismatch(tail: list[str], waits: bool = False) -> int | None:
+def _tail_mismatch(tail: list[str], waits: bool = False, packaged: bool = False) -> int | None:
     """Offset of the first tail line that breaks the template's shape, or None when it holds."""
-    shape = _WAITING_LAUNCHER_TAIL if waits else _LAUNCHER_TAIL
+    if packaged:
+        shape = _PACKAGED_WAITING_TAIL
+    else:
+        shape = _WAITING_LAUNCHER_TAIL if waits else _LAUNCHER_TAIL
     for offset, expected in enumerate(shape):
         if offset == len(tail) or expected not in (None, tail[offset]):
             return offset
@@ -421,27 +436,39 @@ def _vbs_identity(script: str) -> tuple[str, list[str]]:
         env[match[1]] = match[2][1:-1].replace('""', '"')
         index += 1
     tail = lines[index:]
+    packaged = bool(waits and tail[:1] == ["Dim appxExec, appxLoc, payloadBase"])
+    pp_offset = len(_PACKAGED_RESOLVE_TAIL) if packaged else 0
     # A Store install's launcher checks for its alias right before the Run line (launcher_alias_guard).
+    run_offset = pp_offset + 7
     guard = re.fullmatch(r'If Not CreateObject\("Scripting\.FileSystemObject"\)\.FileExists\((' + literal
-                         + r')\) Then WScript\.Quit 0', tail[7]) if waits and len(tail) > 7 else None
+                         + r')\) Then WScript\.Quit 0', tail[run_offset]) if waits and len(tail) > run_offset else None
     if guard:
-        tail = tail[:7] + tail[8:]
-    mismatch = _tail_mismatch(tail, waits)
+        tail = tail[:run_offset] + tail[run_offset + 1:]
+    mismatch = _tail_mismatch(tail, waits, packaged)
     if mismatch is not None:
-        index += mismatch + (1 if guard and mismatch >= 7 else 0)
+        index += mismatch + (1 if guard and mismatch >= run_offset else 0)
         line = _masked_literals(lines[index]) if index < len(lines) else "<end of file>"
         _unverified(f"launcher line {index + 1} is not the installer's: {line[:120]!r}")
-    if not re.fullmatch(r'  env.Item\("PYTHONPATH"\) = ' + literal + r' & existing_pp', tail[2]) or not re.fullmatch(r'  env.Item\("PYTHONPATH"\) = ' + literal, tail[4]):
+    if packaged:
+        resolve_line = tail[1]
+        resolve = re.fullmatch(r'Set appxExec = sh\.Exec\((' + literal + r')\)', resolve_line)
+        resolve_cmd = resolve[1][1:-1].replace('""', '"') if resolve else ""
+        if not re.fullmatch(r'powershell\.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "\(Get-AppxPackage [^ ]+ \| Select-Object -First 1\)\.InstallLocation"', resolve_cmd):
+            _unverified("the launcher's package resolution is not the installer's")
+    if packaged:
+        if not re.fullmatch(r'  env.Item\("PYTHONPATH"\) = payloadBase & "\\hermes-agent[^"]*" & existing_pp', tail[9]) or not re.fullmatch(r'  env.Item\("PYTHONPATH"\) = payloadBase & "\\hermes-agent"', tail[11]):
+            _unverified("the launcher's PYTHONPATH lines are not the installer's")
+    elif not re.fullmatch(r'  env.Item\("PYTHONPATH"\) = ' + literal + r' & existing_pp', tail[2]) or not re.fullmatch(r'  env.Item\("PYTHONPATH"\) = ' + literal, tail[4]):
         _unverified("the launcher's PYTHONPATH lines are not the installer's")
-    if not re.fullmatch(r'sh.CurrentDirectory = ' + literal, tail[6]):
+    if not re.fullmatch(r'sh.CurrentDirectory = ' + literal, tail[13 if packaged else 6]):
         _unverified("the launcher's working-directory line is not the installer's")
     run = re.fullmatch(r'code = sh\.Run\((' + literal + r'), 0, True\)' if waits else r'sh.Run (' + literal + r'), 0, False',
-                       tail[7])
+                       tail[run_offset])
     if not run or not env.get("HERMES_SUPERVISED_CHILD"):
         _unverified("the launcher has no Run line or does not set HERMES_SUPERVISED_CHILD")
     if waits:
         owned = re.fullmatch(r'If code = 1 And CreateObject\("Scripting\.FileSystemObject"\)\.FileExists\(('
-                             + literal + r')\) Then code = 0', tail[9])
+                             + literal + r')\) Then code = 0', tail[run_offset + 2])
         pid_file = owned[1][1:-1].replace('""', '"') if owned else None
         if pid_file is None or pid_file != launcher_pid_file(env.get("HERMES_HOME", "")):
             _unverified("the launcher's exit mapping is not the installer's")
