@@ -255,6 +255,31 @@ def get_disabled_skill_names(platform: str | None = None) -> set[str]:
     return disabled - ESSENTIAL_SKILLS
 
 
+def get_index_excluded_skill_names() -> set[str]:
+    """Names omitted from the system-prompt skills index only (``skills.index_exclude``).
+
+    Unlike ``skills.disabled`` these stay loadable: ``skill_view`` never consults this list, so an
+    excluded skill remains reachable by name (and via ``skills_list``) — the index just stops spending
+    prompt characters on it. Matching is by frontmatter name, directory name, catalog ``load_name`` or
+    root-relative path, so a backup copy sharing the formal skill's name is excluded by its path alone.
+    ``skills.disabled``/``platform_disabled`` still win: a disabled skill is refused by ``skill_view``
+    regardless of this list. The essential ``hermes-agent`` skill can never be excluded — the prompt
+    points at it unconditionally."""
+    excluded = _normalize_string_set(_skills_cfg_get("index_exclude"))
+    return excluded - ESSENTIAL_SKILLS
+
+
+def get_skill_index_group_mode() -> bool:
+    """``skills.index_group_descriptions``: render the prompt index compactly — a category with a
+    DESCRIPTION.md shows that clipped description and names only, and a large same-prefix name group
+    (``agentmemory-…``) is written once instead of repeated per row. Off by default; the classic
+    per-skill rows are byte-identical when unset."""
+    val = _skills_cfg_get("index_group_descriptions")
+    if isinstance(val, str):
+        return val.strip().lower() in {"true", "yes", "1", "on"}
+    return val is True
+
+
 def parse_config_string_list(value) -> list[str]:
     """Normalize a config value that may hold a JSON-array string into a list.
     ``hermes config set`` stores lists as quoted JSON/Python-literal strings;

@@ -31,6 +31,8 @@ _ROW = "    - "
 
 _BLOCK_RE = re.compile(r"<available_skills>\n?(.*?)</available_skills>", re.DOTALL)
 _NAMES_ONLY_RE = re.compile(r"\[names only\]:\s*(.+)$")
+_PREFIX_OMITTED_RE = re.compile(r"\[(?P<prefix>[^\s\[\]]+)… names only(?:[^\]]*)\]:\s*(.+)$")
+_PREFIX_OMITTED_SUFFIX_RE = re.compile(r"\[(?P<prefix>[^\s\[\]]+) prefix omitted(?:[^\]]*)\]:\s*(.+)$")
 
 _Delta = tuple[frozenset, frozenset]
 
@@ -43,13 +45,22 @@ def _row_name(line: str) -> str:
 
 def index_entries(prompt: Any) -> dict[str, str]:
     """``{name: index row}`` for every skill in ``prompt``'s ``<available_skills>`` block; names-only
-    category rows (focus mode) map to ``""``. ``{}`` without a block."""
+    category rows (focus mode) map to ``""``. ``{}`` without a block. Compact-mode prefix rows are
+    expanded back to the full ``skill_view`` names they abbreviate (``agentmemory-<suffix>``)."""
     match = _BLOCK_RE.search(prompt) if isinstance(prompt, str) else None
     entries: dict[str, str] = {}
     for line in match.group(1).splitlines() if match else ():
         if line.strip().startswith("- ") and (name := _row_name(line)):
             entries.setdefault(name, line.rstrip())
-        elif names_only := _NAMES_ONLY_RE.search(line):
+            continue
+        folded = _PREFIX_OMITTED_RE.search(line) or _PREFIX_OMITTED_SUFFIX_RE.search(line)
+        if folded:
+            prefix = folded.group("prefix")
+            for suffix in filter(None, (n.strip() for n in folded.group(2).split(","))):
+                full = prefix + suffix
+                entries.setdefault(full, "")
+            continue
+        if names_only := _NAMES_ONLY_RE.search(line):
             for name in filter(None, (n.strip() for n in names_only.group(1).split(","))):
                 entries.setdefault(name, "")
     return entries
