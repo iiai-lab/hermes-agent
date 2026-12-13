@@ -953,6 +953,21 @@ skills:
 
 Longer rows cost prompt tokens on every session (about one token per four extra characters, per skill whose description is longer than 60). `skill_manage`, `/learn` and the curator use the same width, so the agent may write descriptions up to it. Bundled skills still follow the 60-character authoring standard. Applies to new sessions; agent-scoped.
 
+### Shrinking the skills index (index_exclude and group descriptions)
+
+Large skill trees make the system prompt's skills index the biggest fixed cost of every session. Two settings shrink it without making any skill unloadable:
+
+```yaml
+skills:
+  index_exclude:
+    - shared-agent-memory/agentmemory-harness-maintenance-2026-08-17  # date-stamped copy, omit by path
+  index_group_descriptions: true
+```
+
+`skills.index_exclude` omits named skills from the prompt index only — by declared name, directory name, or root-relative path/load name. Excluded skills stay fully loadable with `skill_view(name)` (and listed by `skills_list`); `skills.disabled` / `platform_disabled` keep their meaning (the skill cannot be loaded at all) and still win when both name a skill. The essential `hermes-agent` skill is never excluded. Past copies of a skill that share its formal name are best omitted by path, so the formal skill stays listed. The index carries a short footnote counting omitted skills.
+
+`skills.index_group_descriptions: true` switches the index to a compact form: a category with a `DESCRIPTION.md` shows that file's description (clipped to 48 characters) and its skills as names only, and a group of ten or more names sharing one prefix (for example `agentmemory-…`) writes the prefix once with the suffixes listed — load them by their full prefixed name as usual. Categories without a `DESCRIPTION.md` keep their plain heading and list names only; a one-skill category still collapses to a single detailed row. Removing either setting restores the classic index; no skill files move. Applies to new sessions; agent-scoped.
+
 ### Guard on agent-created skill writes
 
 When the agent uses `skill_manage` to create, edit, patch, or delete a skill, Hermes can optionally scan the new/updated content for dangerous keyword patterns (credential harvesting, obvious prompt injection, exfil instructions). The scanner is **off by default** — real agent workflows that legitimately touch `~/.ssh/` or mention `$OPENAI_API_KEY` were tripping the heuristic too often. Turn it back on if you want the scanner to prompt you before the agent's skill writes land:
