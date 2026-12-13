@@ -8,8 +8,9 @@ from types import ModuleType
 import pytest
 
 from agent.prompt_builder import build_skills_system_prompt, clear_skills_system_prompt_cache
-from agent.skill_utils import SKILL_PROMPT_DESC_LIMIT, clip_skill_description
+from agent.skill_utils import SKILL_PROMPT_DESC_LIMIT, clip_skill_description, get_index_excluded_skill_names
 from agent.skills_index_delta import index_entries
+from tools.skills_tool import skill_view
 
 LONG = "Use when cutting, publishing, or abandoning a hermes-agent release and its notes."
 
@@ -81,6 +82,117 @@ def test_index_desc_limit_widens_the_index_and_rebuilds_a_stale_snapshot(monkeyp
     assert release_row(fresh_process=True).endswith("...")  # nor the disk snapshot
     config.write_text("skills:\n  index_desc_limit: \"\u00b2\"\n", encoding="utf-8")  # isdigit() but not int()
     assert release_row(fresh_process=True).endswith("...")
+
+
+def test_index_exclude_omits_only_the_named_copy_and_skill_view_still_loads_it(monkeypatch, tmp_path):
+    """skills.index_exclude drops a copy from the prompt index by name or by root-relative path —
+    the path form keeps the formal skill whose name a backup copy shares — while skill_view still
+    loads the omitted copy by its exact path. The essential skill can never be excluded."""
+    import json
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    skills = tmp_path / "skills"
+    _skill(skills, "devops/docker-ops", "Run containers.")
+    _skill(skills, "devops/dated-ops-2026-01-01", "Old dated copy.")
+    _skill(skills, "autonomous-ai-agents/orca-chat-conductor", "Formal conductor.")
+    _skill(skills, "autonomous-ai-agents/orca-chat-conductor/backup-20261212-offload-routing", "Backup copy.")
+    _skill(skills, "hermes-agent", "Operating manual.")
+    _skill(skills, "autonomous-ai-agents/hermes-agent", "Bundled operating manual.")  # same declared name
+    config = tmp_path / "config.yaml"
+
+    def build():
+        clear_skills_system_prompt_cache()
+        return build_skills_system_prompt()
+
+    def entries():
+        return set(index_entries(build()))
+
+    # Off: the formal copy wins its bare name in the index; the backup copy nested inside it is
+    # not listed at all (support-dir pruning hides skill trees under another skill root), though
+    # skill_view still loads it by exact path (asserted below).
+    assert {"docker-ops", "dated-ops-2026-01-01", "orca-chat-conductor"} <= entries()
+    assert "autonomous-ai-agents/orca-chat-conductor/backup-20261212-offload-routing" not in entries()
+
+    config.write_text("skills:\n  index_exclude:\n    - dated-ops-2026-01-01\n"
+                      "    - autonomous-ai-agents/orca-chat-conductor/backup-20261212-offload-routing\n"
+                      "    - hermes-agent\n"
+                      "    - autonomous-ai-agents/hermes-agent\n", encoding="utf-8")
+    clear_skills_system_prompt_cache()  # snapshot-safe build; cache-key flip asserted in the group test
+    shown = entries()
+    assert "dated-ops-2026-01-01" not in shown
+    assert "autonomous-ai-agents/orca-chat-conductor/backup-20261212-offload-routing" not in shown
+    assert "orca-chat-conductor" in shown and "docker-ops" in shown
+    # Essential: with two copies sharing the declared name, the catalog lists only the path form —
+    # both copies stay listed (neither is excluded), asserted just below.
+    assert "skills.index_exclude (2)" in build()  # footnote counts the dated copy and the backup copy
+
+    viewed = json.loads(skill_view("devops/dated-ops-2026-01-01"))
+    assert viewed["success"] is True and viewed["name"] == "dated-ops-2026-01-01"
+    excluded_names = get_index_excluded_skill_names()
+    assert "dated-ops-2026-01-01" in excluded_names
+    assert "hermes-agent" not in excluded_names  # essential name refused at the getter
+    # ...and the path form cannot slip past it either: both copies stay listed by path.
+    assert "autonomous-ai-agents/hermes-agent" in shown
+    assert "hermes-agent" in shown or "autonomous-ai-agents/hermes-agent" in shown
+    # The backup copy nested under the formal skill's tree is path-loadable too.
+    nested = json.loads(skill_view("autonomous-ai-agents/orca-chat-conductor/backup-20261212-offload-routing"))
+    assert nested["success"] is True and "backup-20261212-offload-routing" in nested["path"]
+
+
+def test_group_descriptions_compact_index_and_cache_key(monkeypatch, tmp_path):
+    """skills.index_group_descriptions: a category with DESCRIPTION.md shows the clipped group
+    text with names only, a 10+ same-prefix group writes the prefix once, other multi-skill
+    categories list names only, and a one-skill category keeps its detailed row. The delta parser
+    expands folded rows back to full load names, and flipping the config must not serve a stale
+    cached index."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    skills = tmp_path / "skills"
+    _skill(skills, "creative/ascii-art", "ASCII art banners.")
+    _skill(skills, "creative/pixel-art", "Pixel art sprites.")
+    (skills / "creative" / "DESCRIPTION.md").write_text(
+        "---\ndescription: Creative content generation and visual design tools for every surface and more.\n---\n",
+        encoding="utf-8")
+    for i in range(12):
+        _skill(skills, f"shared-agent-memory/agentmemory-topic-{i:02d}", f"Topic {i} notes.")
+    _skill(skills, "shared-agent-memory/lone-wolf", "Standalone skill.")
+    _skill(skills, "devops/docker-ops", "Run containers.")
+    _skill(skills, "devops/terraform-ops", "Plan infra.")
+    _skill(skills, "computer-use", "Drive the desktop.")
+    # One-skill category that DOES have a DESCRIPTION.md: must keep its single detailed row.
+    _skill(skills, "note-taking/obsidian", "Save notes in Obsidian.")
+    (skills / "note-taking" / "DESCRIPTION.md").write_text(
+        "Note taking skills, to save information and assist with knowledge work.\n", encoding="utf-8")
+    config = tmp_path / "config.yaml"
+
+    classic = build_skills_system_prompt()
+    assert "Creative content generation" not in classic
+    assert "- agentmemory-topic-00: Topic 0 notes." in classic
+
+    config.write_text("skills:\n  index_group_descriptions: true\n", encoding="utf-8")
+    compact = build_skills_system_prompt()  # no manual cache clear: the key must have moved
+    assert "compact" not in classic
+    block = re.search(r"<available_skills>\n(.*?)\n</available_skills>", compact, re.DOTALL).group(1)
+    lines = block.splitlines()
+    described = next(l for l in lines if l.startswith("  creative — "))
+    assert described.startswith("  creative — Creative content generation and visual design... ")
+    assert "ascii-art" in described and "pixel-art" in described and "- ascii-art:" not in block
+    folded = next(l for l in lines if "[agentmemory-… names only" in l)
+    assert folded.count("agentmemory-") == 2  # prefix written once, plus the load instruction
+    assert "topic-00" in folded and "agentmemory-topic-00" not in folded
+    assert "  devops [names only]: docker-ops, terraform-ops" in lines
+    assert "  - computer-use: Drive the desktop." in lines  # one-skill category keeps its row
+    assert "  - obsidian: Save notes in Obsidian." in lines  # ...even when the category has a DESCRIPTION.md
+    assert not any(l.startswith("  note-taking —") for l in lines)
+    assert "omit per-skill descriptions in this compact index" in compact  # footnote names the form
+
+    entries = index_entries(compact)
+    assert {"ascii-art", "pixel-art", "docker-ops", "terraform-ops", "computer-use", "lone-wolf",
+            "obsidian"} <= set(entries)
+    assert {f"agentmemory-topic-{i:02d}" for i in range(12)} <= set(entries)
+
+    config.write_text("skills:\n  index_group_descriptions: false\n", encoding="utf-8")
+    restored = build_skills_system_prompt()
+    assert restored == classic  # removing the setting restores the classic index byte for byte
 
 
 @contextlib.contextmanager

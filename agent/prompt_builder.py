@@ -22,9 +22,10 @@ from hermes_constants import (
 from agent.model_metadata import CHARS_PER_TOKEN
 from agent.runtime_cwd import resolve_agent_cwd
 from agent.skill_utils import (
-    EXCLUDED_SKILL_DIRS, SKILL_PROMPT_DESC_LIMIT, SKILL_SUPPORT_DIRS,
+    ESSENTIAL_SKILLS, EXCLUDED_SKILL_DIRS, SKILL_PROMPT_DESC_LIMIT, SKILL_SUPPORT_DIRS,
     TIER_LOCAL, clip_skill_description, extract_skill_conditions, extract_skill_description,
-    get_disabled_skill_names, get_skill_desc_limit, get_skill_search_roots,
+    get_disabled_skill_names, get_index_excluded_skill_names, get_skill_index_group_mode,
+    get_skill_desc_limit, get_skill_search_roots,
     iter_skill_index_files, parse_frontmatter, skill_matches_apps, skill_matches_environment,
     skill_matches_platform, skill_matches_platform_list,
 )
@@ -1294,37 +1295,127 @@ def _scan_extra_root(root: Path, skill_files, tier: int, log_fmt: str) -> list[t
     return rows
 
 
-def _label_visible_entries(visible_entries: list[dict], skills_by_category: dict[str, list[tuple[str, str]]]) -> None:
-    """Index rows under each entry's ``load_name`` (what skill_view accepts)."""
+def _label_visible_entries(visible_entries: list[dict], skills_by_category: dict[str, list[tuple[str, str]]],
+                           excluded: set[str] | None = None) -> int:
+    """Index rows under each entry's ``load_name`` (what skill_view accepts), skipping any copy
+    ``skills.index_exclude`` names; returns the skipped count for the footnote. Omission is
+    index-only — ``skill_view`` resolution never consults the exclude list."""
     from agent.skill_utils import TIER_PROJECT
+    omitted = 0
     for entry in (e for e in visible_entries if e["load_name"]):
+        if excluded and _index_exclude_matches(entry, excluded):
+            omitted += 1
+            continue
         desc = entry.get("description", "")
         if entry["tier"] == TIER_PROJECT:
             desc = f"[project] {desc}".strip()
         category = entry.get("category") or "general"
         skills_by_category.setdefault(category, []).append((entry["load_name"], desc))
+    return omitted
+
+
+def _index_exclude_matches(entry: dict, excluded: set[str]) -> bool:
+    """True when ``skills.index_exclude`` names this copy by declared name, ``load_name`` or
+    root-relative directory path. The path form lets a backup copy be omitted without naming —
+    and thus omitting — the formal skill that shares its declared name. The essential
+    ``hermes-agent`` skill never matches, even by its full path."""
+    if str(entry.get("name") or "") in ESSENTIAL_SKILLS or entry.get("load_name") in ESSENTIAL_SKILLS:
+        return False
+    keys = {str(entry.get("name") or ""), entry.get("load_name"), entry.get("relative_path")} - {"", None}
+    return bool(keys & excluded)
+
+
+_GROUP_DESC_LIMIT = 48
+
+
+def _read_group_description(root: Path, category: str) -> str:
+    """Clipped ``DESCRIPTION.md`` text for *category* (its own file, else the nearest ancestor
+    category's), or "" when none exists. Rendered on the category heading in compact mode so the
+    group carries one description instead of one per skill."""
+    if not category or category == "plugin":
+        return ""
+    parts = [p for p in category.replace("\\", "/").split("/") if p not in ("", ".", "..") and ":" not in p]
+    candidates = [root.joinpath(*parts[:depth]) / "DESCRIPTION.md" for depth in range(len(parts), 0, -1)]
+    if category == "general":
+        candidates.append(root / "DESCRIPTION.md")
+    resolved_root = root.resolve()
+    for path in candidates:
+        try:
+            if not path.is_file() or not path.resolve().is_relative_to(resolved_root):
+                continue
+            raw = path.read_text(encoding="utf-8-sig")
+            if not raw.endswith("\n"):
+                raw += "\n"  # a frontmatter-only file must still close its --- fence
+            frontmatter, body = parse_frontmatter(raw)
+            desc = extract_skill_description(frontmatter, limit=_GROUP_DESC_LIMIT)
+            if not desc:  # plain-text DESCRIPTION.md (no frontmatter): first non-heading paragraph
+                for para in body.replace("\r\n", "\n").split("\n\n"):
+                    text = " ".join(line.strip() for line in para.splitlines() if not line.lstrip().startswith("#"))
+                    text = " ".join(text.split())
+                    if text:
+                        desc = clip_skill_description(text, limit=_GROUP_DESC_LIMIT)
+                        break
+        except Exception:
+            logger.debug("Could not read skill category description %s", path, exc_info=True)
+            continue
+        if desc:
+            return desc
+    return ""
+
+
+def _prefix_groups(names: list[str]) -> dict[str, list[str]]:
+    """``{prefix: suffixes}`` for each hyphen-terminated name prefix shared by 10+ names
+    (``agentmemory-…``): the compact index writes each such prefix once instead of repeating it
+    per row. Load names stay the full prefixed names — ``skill_view`` resolves those, never a
+    bare suffix. A path-like load name (``shared-agent-memory/.skill-…``) never folds."""
+    groups: dict[str, list[str]] = {}
+    for name in names:
+        head, sep, tail = name.partition("-")
+        if (sep and head and tail and not name.startswith(".")
+                and not any(ch.isspace() or ch in "[],/:" for ch in name)):
+            groups.setdefault(head + "-", []).append(name)
+    return {
+        prefix: sorted({n[len(prefix):] for n in members})
+        for prefix, members in groups.items()
+        if len(members) >= 10 and all(n[len(prefix):] and "/" not in n[len(prefix):] for n in members)
+    }
 
 
 def _render_skills_index(
     skills_by_category: dict[str, list[tuple[str, str]]],
     compact_categories: frozenset[str] | None, available_tools: set[str] | None, unloadable: list[str] = (),
+    group_descriptions: dict[str, str] | None = None, excluded_count: int = 0,
 ) -> str:
     """Render the ## Skills block; "" when there is nothing to list. *unloadable* names (different skills
-    sharing a name AND relative path within one tier — one root or several) get a rename note instead of a row skill_view would refuse."""
+    sharing a name AND relative path within one tier — one root or several) get a rename note instead of a row skill_view would refuse.
+    ``group_descriptions`` not None enables compact mode (``skills.index_group_descriptions``): a category
+    with a DESCRIPTION.md shows that clipped text and names only, other multi-skill categories list
+    names only, and a large shared name prefix is written once. *excluded_count* counts copies
+    ``skills.index_exclude`` omitted (still loadable)."""
     if not skills_by_category:
         return ""
     # Demoted categories collapse to one names-only line. NEVER drop entries — agent-created skills are the
     # model's project memory and it won't rediscover them via skills_list. Nested categories follow their parent.
     demoted = frozenset(cat for cat in skills_by_category if cat.split("/", 1)[0] in (compact_categories or frozenset()))
-    hidden_note = (
-        "\n(Categories marked [names only] are outside the current coding "
-        "context, so their descriptions are omitted — the skills work "
-        "normally and load with skill_view(name) as usual.)"
-    ) if demoted else ""
+    group_mode = group_descriptions is not None
+    if group_mode:
+        hidden_note = ("\n(Categories marked [names only] omit per-skill descriptions in this compact "
+                       "index — load any listed skill with skill_view(name) as usual.)")
+    elif demoted:
+        hidden_note = (
+            "\n(Categories marked [names only] are outside the current coding "
+            "context, so their descriptions are omitted — the skills work "
+            "normally and load with skill_view(name) as usual.)"
+        )
+    else:
+        hidden_note = ""
     if unloadable:
         hidden_note += (f"\n(A copy of {', '.join(unloadable)} is not listed: it shares both its name and its path "
                         "with a different skill in the same skills directory tier (e.g. another external_dirs entry), "
                         "so skill_view cannot load it — rename one.)")
+    if excluded_count:
+        hidden_note += (f"\n(Skills omitted by skills.index_exclude ({excluded_count}) "
+                        "still load normally with skill_view(name).)")
     # Don't name web_search when the session has no web tools (dangling reference).
     _basic_tools = "terminal" if available_tools is not None and "web_search" not in available_tools else "web_search or terminal"
     index_lines = []
@@ -1336,6 +1427,25 @@ def _render_skills_index(
         rows: dict[str, str] = {}
         for name, desc in sorted(entries, key=lambda x: x[0]):  # stable: first entry per name wins
             rows.setdefault(name, desc)
+        if group_mode and len(rows) > 1:
+            group_desc = (group_descriptions or {}).get(category, "")
+            folded = _prefix_groups(sorted(rows))
+            if folded:
+                index_lines.append(f"  {category} — {group_desc}:" if group_desc else f"  {category}:")
+                folded_names = {f"{prefix}{suffix}" for prefix, suffixes in folded.items() for suffix in suffixes}
+                for prefix in sorted(folded):
+                    index_lines.append(
+                        f"    [{prefix}… names only — load as skill_view('{prefix}<name>')]: "
+                        f"{', '.join(folded[prefix])}")
+                rest = sorted(set(rows) - folded_names)
+                if rest:
+                    index_lines.append(f"    [names only]: {', '.join(rest)}")
+                continue
+            if group_desc:
+                index_lines.append(f"  {category} — {group_desc} [names only]: {', '.join(sorted(rows))}")
+                continue
+            index_lines.append(f"  {category} [names only]: {', '.join(sorted(rows))}")
+            continue
         # A one-skill category is a single top-level row: its header would only repeat what the row
         # says (a skill at the top of the tree is its own category, so the name printed twice).
         indent = "  " if len(rows) == 1 else "    "
@@ -1384,6 +1494,10 @@ def _build_skills_system_prompt_inner(
     # The resolved platform is part of the key: per-platform disabled-skill lists need distinct cache entries.
     _platform_hint = _current_session_platform_hint()
     disabled = get_disabled_skill_names(_platform_hint or None)
+    # Index-only omission (skills.index_exclude) never disables a skill; it only changes what this
+    # render lists, so both it and the compact-mode flag join the cache key like the disabled set.
+    indexed_excluded = get_index_excluded_skill_names()
+    group_mode = get_skill_index_group_mode()
     # Plugin-registered skills (ctx.register_skill) are registry state, not files under any scanned
     # root — the snapshot manifest can't see them change, so they participate in the cache key.
     plugin_rows = _plugin_skill_prompt_rows(disabled, available_tools, available_toolsets, _platform_hint or None)
@@ -1399,6 +1513,7 @@ def _build_skills_system_prompt_inner(
         tuple(sorted(str(ts) for ts in (available_toolsets or set()))),
         _platform_hint, tuple(sorted(disabled)), tuple(sorted(compact_categories or ())),
         _oneshot_prompt_variant(), tuple(plugin_rows), get_skill_desc_limit(),
+        tuple(sorted(indexed_excluded)), group_mode, _GROUP_DESC_LIMIT,
     )
     snapshot = _load_skills_snapshot(skills_dir, manifest)
     app_gated = snapshot is not None and any(
@@ -1444,15 +1559,19 @@ def _build_skills_system_prompt_inner(
         for entry, ok in rows])
     visible_entries = [e for e in resolved
                        if e["visible"] and e["status"] != "shadowed" and not is_disabled_entry(e, disabled)]
-    _label_visible_entries(visible_entries, skills_by_category)
+    omitted_count = _label_visible_entries(visible_entries, skills_by_category, indexed_excluded)
     if plugin_rows:
         # Same category label skills_list gives registry skills; qualified names are already
         # namespaced (plugin:skill) so they cannot collide with on-disk load_names.
         listed = {name for entries in skills_by_category.values() for name, _ in entries}
         for name, desc in plugin_rows:
-            if name not in listed:
-                listed.add(name)
-                skills_by_category.setdefault("plugin", []).append((name, desc))
+            if name in listed:
+                continue
+            if name in indexed_excluded:
+                omitted_count += 1
+                continue
+            listed.add(name)
+            skills_by_category.setdefault("plugin", []).append((name, desc))
     if snapshot is None:  # persist for fast cold-start reuse (best-effort)
         try:
             atomic_json_write(_skills_prompt_snapshot_path(), {
@@ -1464,7 +1583,23 @@ def _build_skills_system_prompt_inner(
             logger.debug("Could not write skills prompt snapshot: %s", e)
 
     unloadable = sorted({e["name"] for e in visible_entries if not e["load_name"]})
-    result = _render_skills_index(skills_by_category, compact_categories, available_tools, unloadable)
+    group_descriptions: dict[str, str] | None = None
+    if group_mode:
+        # A category's DESCRIPTION.md sits beside its skills under the root that contributed the
+        # entry; the first root (precedence order) providing text wins.
+        group_descriptions = {}
+        category_roots: dict[str, list[Path]] = {}
+        for entry in visible_entries:
+            if entry["load_name"] and not _index_exclude_matches(entry, indexed_excluded):
+                category_roots.setdefault(entry.get("category") or "general", []).append(entry["root"])
+        for category, roots in category_roots.items():
+            for root in dict.fromkeys(roots):
+                text = _read_group_description(root, category)
+                if text:
+                    group_descriptions[category] = text
+                    break
+    result = _render_skills_index(skills_by_category, compact_categories, available_tools, unloadable,
+                                  group_descriptions, omitted_count)
     with _SKILLS_PROMPT_CACHE_LOCK:
         _SKILLS_PROMPT_CACHE[cache_key] = result
         _SKILLS_PROMPT_CACHE.move_to_end(cache_key)
