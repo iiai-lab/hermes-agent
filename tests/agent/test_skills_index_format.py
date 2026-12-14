@@ -205,7 +205,7 @@ def test_disabled_exclude_and_groups_compose_on_an_agentmemory_heavy_tree(monkey
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     skills = tmp_path / "skills"
-    desc = "Use when handling this topic; the long description text goes here."
+    desc = "Use when handling this topic; long description text here."  # < the 60-char index clip
     for i in range(14):
         _skill(skills, f"shared-agent-memory/agentmemory-topic-{i:02d}", desc)
     dated = [f"agentmemory-review-checklist-2026-11-0{n}" for n in (1, 2, 3)]
@@ -234,8 +234,9 @@ def test_disabled_exclude_and_groups_compose_on_an_agentmemory_heavy_tree(monkey
     assert listed_classic - listed_compact == set(dated)  # only the dated copies leave the index
     assert listed_compact - listed_classic == set()
     assert "skills.index_exclude (3)" in compact  # the already-disabled name is not counted twice
-    assert desc not in compact  # per-skill descriptions are gone from the compact index
-    assert len(compact) < len(classic) - 15 * len(desc) // 2
+    assert desc in classic  # the classic index prints each description whole (it is under the clip)
+    assert desc not in compact  # ...and the compact index prints none of them
+    assert len(compact) < len(classic) - (15 * len(desc)) // 2  # shrinks by about half the 15 descriptions
 
     for name in sorted(listed_compact):  # everything the compact index lists still loads by name
         assert json.loads(skill_view(name))["success"] is True, name
