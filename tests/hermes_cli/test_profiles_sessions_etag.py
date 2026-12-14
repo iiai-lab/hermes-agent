@@ -35,6 +35,7 @@ class _ProfilesEtagBase:
 
         import hermes_state
         from hermes_constants import get_hermes_home
+        from hermes_cli.web_routers import profiles
         from hermes_cli.web_server import app, _SESSION_HEADER_NAME, _SESSION_TOKEN
 
         self.home = get_hermes_home()
@@ -42,6 +43,14 @@ class _ProfilesEtagBase:
 
         self.client = TestClient(app)
         self.client.headers[_SESSION_HEADER_NAME] = _SESSION_TOKEN
+
+        # The aggregate route's singleflight TTL would serve pre-change payloads to the
+        # out-of-band DB writes these tests seed between reads (the sidebar class below
+        # does the same for its cache). TTL to zero measures the plain ETag contract.
+        monkeypatch.setattr(profiles, "_PROFILES_SESSIONS_CACHE_TTL_SECONDS", 0)
+        profiles.invalidate_profiles_sessions_cache()
+        yield
+        profiles.invalidate_profiles_sessions_cache()
 
     def _url(self, extra: str = ""):
         base = f"{self._route}{self._query}"
