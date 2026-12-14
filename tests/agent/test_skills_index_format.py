@@ -195,6 +195,56 @@ def test_group_descriptions_compact_index_and_cache_key(monkeypatch, tmp_path):
     assert restored == classic  # removing the setting restores the classic index byte for byte
 
 
+def test_disabled_exclude_and_groups_compose_on_an_agentmemory_heavy_tree(monkeypatch, tmp_path):
+    """The shape a long-lived agent home has: mostly skills.disabled, a handful of dated
+    agentmemory-* copies kept out of the index via skills.index_exclude, and the compact index on.
+    The three settings must compose — a disabled skill stays unlisted AND unloadable (and is never
+    counted in the exclude footnote), an excluded skill stays loadable, every other skill is still
+    reachable from the compact index, and the section shrinks well below the classic one."""
+    import json
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    skills = tmp_path / "skills"
+    desc = "Use when handling this topic; the long description text goes here."
+    for i in range(14):
+        _skill(skills, f"shared-agent-memory/agentmemory-topic-{i:02d}", desc)
+    dated = [f"agentmemory-review-checklist-2026-11-0{n}" for n in (1, 2, 3)]
+    for name in dated:
+        _skill(skills, f"shared-agent-memory/{name}", desc)
+    _skill(skills, "shared-agent-memory/agentmemory-old-2026-01-01", desc)  # disabled AND excluded
+    for letter in "abcdef":
+        _skill(skills, f"devops/ops-{letter}", desc)
+    config = tmp_path / "config.yaml"
+    disabled_only = "skills:\n  disabled:\n    - agentmemory-old-2026-01-01\n    - ops-f\n"
+
+    config.write_text(disabled_only, encoding="utf-8")
+    classic = build_skills_system_prompt()
+    listed_classic = set(index_entries(classic))
+    assert not {"agentmemory-old-2026-01-01", "ops-f"} & listed_classic
+    assert set(dated) <= listed_classic and "ops-a" in listed_classic
+
+    config.write_text(
+        disabled_only
+        + "  index_group_descriptions: true\n  index_exclude:\n"
+        + "".join(f"    - {name}\n" for name in [*dated, "agentmemory-old-2026-01-01"]),
+        encoding="utf-8")
+    compact = build_skills_system_prompt()  # no manual cache clear: the key must have moved
+    listed_compact = set(index_entries(compact))
+
+    assert listed_classic - listed_compact == set(dated)  # only the dated copies leave the index
+    assert listed_compact - listed_classic == set()
+    assert "skills.index_exclude (3)" in compact  # the already-disabled name is not counted twice
+    assert desc not in compact  # per-skill descriptions are gone from the compact index
+    assert len(compact) < len(classic) - 15 * len(desc) // 2
+
+    for name in sorted(listed_compact):  # everything the compact index lists still loads by name
+        assert json.loads(skill_view(name))["success"] is True, name
+    for name in dated:  # index-only omission: excluded skills stay loadable
+        assert json.loads(skill_view(name))["success"] is True, name
+    for name in ("agentmemory-old-2026-01-01", "ops-f"):  # skills.disabled still wins
+        assert json.loads(skill_view(name))["success"] is False, name
+
+
 @contextlib.contextmanager
 def _without_modules(*names: str):
     saved = []
