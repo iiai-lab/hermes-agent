@@ -1,6 +1,18 @@
 """Archived profile pages count archived rows even when live pins back-fill."""
 
+import pytest
 from starlette.testclient import TestClient
+
+
+@pytest.fixture(autouse=True)
+def _uncached_aggregate(_isolate_hermes_home):
+    """The aggregate route's singleflight TTL would serve a stale payload across
+    the direct DB writes this test does between its two page reads."""
+    from hermes_cli.web_routers import profiles
+
+    profiles._profiles_sessions_cache_clear()
+    yield
+    profiles._profiles_sessions_cache_clear()
 
 
 def test_archived_profiles_pages_do_not_lose_rows_to_non_archived_pins(_isolate_hermes_home):

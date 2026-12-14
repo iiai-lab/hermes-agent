@@ -257,6 +257,24 @@ _SIDEBAR_PROFILE_CACHE_MAX_ENTRIES = 256
 _SIDEBAR_PROFILE_CACHE = OrderedDict()
 _SIDEBAR_PROFILE_CACHE_LOCK = threading.Lock()
 
+# Session-aggregate cache TTL: the list's ORDER matters to its clients (History's pagination),
+# so it reuses a shorter window than the sidebar's 5s — a burst coalesces, staleness is bounded
+# tighter than a user would notice after a mutation that missed the invalidation seam.
+_PROFILES_SESSIONS_CACHE_TTL_SECONDS = 2.0
+_PROFILES_SESSIONS_CACHE_MAX_ENTRIES = 32
+_PROFILES_SESSIONS_CACHE_LOCK = threading.Lock()
+_PROFILES_SESSIONS_CACHE: OrderedDict = OrderedDict()
+
+
+def _profiles_sessions_cache_clear():
+    with _PROFILES_SESSIONS_CACHE_LOCK:
+        _PROFILES_SESSIONS_CACHE.clear()
+
+
+def invalidate_profiles_sessions_cache() -> None:
+    """Drop every cached /api/profiles/sessions payload (a mutating route calls this)."""
+    _profiles_sessions_cache_clear()
+
 
 def _stat_fingerprint(path: Path):
     """Return identity + mutation metadata without opening the file."""
@@ -349,6 +367,75 @@ def _sidebar_profile_cache_put(key, value):
 def _sidebar_profile_cache_clear():
     with _SIDEBAR_PROFILE_CACHE_LOCK:
         _SIDEBAR_PROFILE_CACHE.clear()
+
+
+def _profiles_sessions_cached(key, scan):
+    """Single-flight + TTL reuse for one /api/profiles/sessions payload build.
+
+    Same contract as :func:`_sidebar_singleflight_cache`, without a fingerprint:
+    the list's staleness is bounded by the TTL, and a mutating route invalidates
+    the whole cache explicitly (``invalidate_profiles_sessions_cache``) — a DB
+    stat fingerprint would re-scan a store that is written continuously, keeping
+    only the coalescing and defeating the TTL.
+
+    The caller builds ``key`` from the resolved targets and every query
+    parameter; ``scan`` is the zero-arg payload builder. Concurrent identical
+    keys wait on one plain Lock (FastAPI runs the sync handler in the AnyIO
+    worker pool, so contenders sleep without holding the GIL) and share one
+    scan. A payload carrying ``errors[]`` is a failed profile scan, not a
+    successful empty page, and is returned without being cached — caching it
+    would hold the failure in front of a store that has already recovered, for
+    the whole TTL. Cached payloads are deep-copied on store and hit so a caller
+    or serializer cannot mutate shared state.
+    """
+    ttl = _PROFILES_SESSIONS_CACHE_TTL_SECONDS
+    if ttl <= 0:
+        return scan()
+
+    now = time.monotonic()
+    with _PROFILES_SESSIONS_CACHE_LOCK:
+        item = _PROFILES_SESSIONS_CACHE.get(key)
+        if item is not None and now < item[0]:
+            _PROFILES_SESSIONS_CACHE.move_to_end(key)
+            return copy.deepcopy(item[1])
+        if item is not None:
+            _PROFILES_SESSIONS_CACHE.pop(key, None)
+
+    def _store(result):
+        try:
+            snapshot = copy.deepcopy(result)
+        except Exception:  # health: allow BLE001 -- deep-copies of the payload can fail on any
+            # row shape; the response is already built, so logging and returning it uncached
+            # is the same degrade path the sidebar's cache uses (its identical except block).
+            _log.exception("profiles sessions response could not be cached")
+            return
+        with _PROFILES_SESSIONS_CACHE_LOCK:
+            _PROFILES_SESSIONS_CACHE[key] = (time.monotonic() + ttl, snapshot)
+            _PROFILES_SESSIONS_CACHE.move_to_end(key)
+            while len(_PROFILES_SESSIONS_CACHE) > _PROFILES_SESSIONS_CACHE_MAX_ENTRIES:
+                _PROFILES_SESSIONS_CACHE.popitem(last=False)
+
+    with _PROFILES_SESSIONS_REFRESH_LOCK:
+        now = time.monotonic()
+        with _PROFILES_SESSIONS_CACHE_LOCK:
+            item = _PROFILES_SESSIONS_CACHE.get(key)
+            if item is not None and now < item[0]:
+                return copy.deepcopy(item[1])
+        result = scan()
+        # A 200 carrying errors[] is a FAILED profile scan, not a successful empty
+        # page. Caching it would serve the failed page in front of a store that has
+        # already recovered, for the whole TTL.
+        if not (isinstance(result, dict) and result.get("errors")):
+            _store(result)
+        return result
+
+
+_PROFILES_SESSIONS_REFRESH_LOCK = threading.Lock()
+
+
+def _profiles_sessions_cache_clear():
+    with _PROFILES_SESSIONS_CACHE_LOCK:
+        _PROFILES_SESSIONS_CACHE.clear()
 
 
 def _profile_state_db(home) -> Optional[Path]:
@@ -584,9 +671,14 @@ def get_profiles_sessions(
     projection as ``/api/sessions``. ``search`` / ``active_before`` / ``max_messages`` /
     ``exclude_pinned`` filter rows server-side (:class:`_ListRowFilter`); the answer echoes the applied ``search``.
 
-    Clients revalidate this aggregate with If-None-Match, so it gets the same conditional
-    treatment as ``/api/sessions`` (#165247): content ETag + no-cache, and a matching
-    validator answered 304 with zero bytes."""
+    The payload build runs behind :func:`_profiles_sessions_cached`: the desktop's refresh
+    bursts fire many identical GETs at once, and every one of them used to open every
+    profile's state.db. Concurrent identical reads share one scan; the TTL reuses the
+    payload briefly; a mutating route invalidates the cache explicitly. The key carries the
+    RESOLVED targets (the profile sequence this caller's scope produced) and every query
+    parameter, so differently scoped or differently shaped reads never share a payload.
+    ``request`` stays out of both: the ETag / If-None-Match handling below is stamped per
+    request on top of the (possibly cached) payload, exactly as the sidebar route does."""
     if archived not in ("exclude", "only", "include"):
         raise HTTPException(status_code=400, detail="archived must be one of: exclude, only, include")
     if order not in ("created", "recent"):
@@ -611,57 +703,63 @@ def get_profiles_sessions(
                                 active_before=active_before, max_messages=max_messages,
                                 exclude_pinned=exclude_pinned, owner=owner_rule() if exclude_pinned else None)
 
-    merged: list[dict[str, Any]] = []
-    totals: dict[str, int] = {}
-    errors: list[dict[str, str]] = []
-    now = time.time()
-    for name, home in targets:
-        def _read(store, name=name, home=home):
-            include_subagents, exclude = subagent_listing_scope(
-                home, source=filters["source"], sources=filters["sources"],
-                exclude_sources=filters["exclude_sources"])
-            scoped = {**filters, "exclude_sources": exclude, "include_subagents": include_subagents}
-            rows = _session_rows(
-                store, limit=None if row_filter.active else per_profile, offset=0,
-                order_by_last_active=order == "recent",
-                # Same SQL-level blob skip as /api/sessions.
-                compact_rows=not full, include_pinned=True, **scoped)
-            if row_filter.active:
-                pinned = _PinnedReach(store, row_filter.owner) if row_filter.exclude_pinned else None
-                rows = [row for row in rows if row_filter.matches(row, pinned)]
-                totals[name] = len(rows)
+    def _build_payload() -> dict[str, Any]:
+        merged: list[dict[str, Any]] = []
+        totals: dict[str, int] = {}
+        errors: list[dict[str, str]] = []
+        now = time.time()
+        for name, home in targets:
+            def _read(store, name=name, home=home):
+                include_subagents, exclude = subagent_listing_scope(
+                    home, source=filters["source"], sources=filters["sources"],
+                    exclude_sources=filters["exclude_sources"])
+                scoped = {**filters, "exclude_sources": exclude, "include_subagents": include_subagents}
+                rows = _session_rows(
+                    store, limit=None if row_filter.active else per_profile, offset=0,
+                    order_by_last_active=order == "recent",
+                    # Same SQL-level blob skip as /api/sessions.
+                    compact_rows=not full, include_pinned=True, **scoped)
+                if row_filter.active:
+                    pinned = _PinnedReach(store, row_filter.owner) if row_filter.exclude_pinned else None
+                    rows = [row for row in rows if row_filter.matches(row, pinned)]
+                    totals[name] = len(rows)
+                    merged.extend(_tag_rows(rows, name, now))
+                    return
+                sources_in = [filters["source"]] if filters["source"] else (filters["sources"] or [])
+                totals[name] = store.sessions.count_sessions(SessionCountQuery(
+                    sources=tuple(sources_in) or None, exclude_sources=tuple(exclude or ()),
+                    min_message_count=filters["min_message_count"], include_archived=filters["include_archived"],
+                    archived_only=filters["archived_only"], exclude_children=True, include_subagents=include_subagents))
                 merged.extend(_tag_rows(rows, name, now))
-                return
-            sources_in = [filters["source"]] if filters["source"] else (filters["sources"] or [])
-            totals[name] = store.sessions.count_sessions(SessionCountQuery(
-                sources=tuple(sources_in) or None, exclude_sources=tuple(exclude or ()),
-                min_message_count=filters["min_message_count"], include_archived=filters["include_archived"],
-                archived_only=filters["archived_only"], exclude_children=True, include_subagents=include_subagents))
-            merged.extend(_tag_rows(rows, name, now))
-        _read_profile_db(name, home, errors, _read)
+            _read_profile_db(name, home, errors, _read)
 
-    sort_key = "last_active" if order == "recent" else "started_at"
-    merged.sort(key=lambda s: s.get(sort_key) or s.get("started_at") or 0, reverse=True)
-    if archived == "only" and not row_filter.active:
-        # Pinned live chats back-fill this view, but cannot consume positions
-        # in its archived-only cursor (whose total counts only archived rows).
-        window = _pinned_window([s for s in merged if s.get("archived")], offset, limit)
-        # Keep backfill after the window: clients retain only limit rows plus pins.
-        window.extend(s for s in merged if s.get("pinned") and not s.get("archived"))
-    else:
-        window = _pinned_window(merged, offset, limit)
-    if not full:
-        _strip_session_list_rows(window)
+        sort_key = "last_active" if order == "recent" else "started_at"
+        merged.sort(key=lambda s: s.get(sort_key) or s.get("started_at") or 0, reverse=True)
+        if archived == "only" and not row_filter.active:
+            # Pinned live chats back-fill this view, but cannot consume positions
+            # in its archived-only cursor (whose total counts only archived rows).
+            window = _pinned_window([s for s in merged if s.get("archived")], offset, limit)
+            # Keep backfill after the window: clients retain only limit rows plus pins.
+            window.extend(s for s in merged if s.get("pinned") and not s.get("archived"))
+        else:
+            window = _pinned_window(merged, offset, limit)
+        if not full:
+            _strip_session_list_rows(window)
+        return {"sessions": window, "total": sum(totals.values()), "profile_totals": totals,
+                "limit": limit, "offset": offset, "errors": errors,
+                "storage": _corrupt_profile_stores(targets),
+                **({"search": row_filter.search} if row_filter.search else {})}
+
+    payload = _profiles_sessions_cached(
+        (tuple(name for name, _home in targets), limit, offset, min_messages, archived, order,
+         profile, source, sources, exclude_sources, full, search, active_before, max_messages,
+         exclude_pinned),
+        _build_payload)
     # Function-level import: the same sibling-router pattern files.py uses for
     # sessions.py (no module-level edge between the two routers).
     from hermes_cli.web_routers.sessions import _conditional_list_response
 
-    return _conditional_list_response(
-        request,
-        {"sessions": window, "total": sum(totals.values()), "profile_totals": totals,
-         "limit": limit, "offset": offset, "errors": errors,
-         "storage": _corrupt_profile_stores(targets),
-         **({"search": row_filter.search} if row_filter.search else {})})
+    return _conditional_list_response(request, payload)
 
 
 @_sidebar_singleflight_cache(fingerprint=_sidebar_sessions_fingerprint)

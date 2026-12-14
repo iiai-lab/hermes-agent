@@ -36,6 +36,7 @@ from hermes_cli.web_routers._common import (
     CORRUPT_STORE_DETAIL, corrupt_store_as_status, corrupt_store_status, log as _log, destructive_profile, http_failure,
     is_transient_store_error,
 )
+from hermes_cli.web_routers.profiles import invalidate_profiles_sessions_cache
 from persistence.conversation.messages import TranscriptCursor, TranscriptRead, TranscriptView
 from persistence.conversation.sessions import SessionCountQuery, SessionOrder, SessionQuery, SessionWindow
 from persistence.core.errors import AuthorityRefusal, CorruptStoreError, PersistenceError, SearchIndexCorrupt, StoreReplaced
@@ -620,6 +621,7 @@ async def bulk_delete_sessions_endpoint(body: BulkDeleteSessions):
     ids = [sid for sid in body.ids or () if isinstance(sid, str) and sid]
     via_owner, result = await _write_or_hand_to_owner(profile, _delete, {"ids": ids})
     deleted, skipped = (result["deleted"], result.get("skipped_ids") or []) if via_owner else result
+    invalidate_profiles_sessions_cache()
     return {"ok": True, "deleted": deleted, "skipped_active": skipped}
 
 
@@ -637,9 +639,11 @@ async def import_sessions_endpoint(request: Request):
 
     from hermes_cli.web_server_sessions import _mutate_session_request
     anchor = body.sessions[0].get('id', '') if body.sessions else ''
-    return await _mutate_session_request(request, body.profile, anchor,
+    result = await _mutate_session_request(request, body.profile, anchor,
         request_id=body.request_id, expected_revision=body.expected_revision,
         operation='import', payload={'sessions': body.sessions})
+    invalidate_profiles_sessions_cache()
+    return result
 
 
 @manage_router.get("/api/sessions/empty/count")
@@ -673,6 +677,7 @@ async def delete_empty_sessions_endpoint(profile: Optional[str] = None):
         return len(removed)
 
     via_owner, deleted = await _write_or_hand_to_owner(profile, _delete_empty, {"empty": True})
+    invalidate_profiles_sessions_cache()
     return {"ok": True, "deleted": deleted["deleted"] if via_owner else deleted}
 
 
@@ -1176,6 +1181,7 @@ async def delete_session_endpoint(session_id: str, request: Request, profile: Op
     # delete path does (#60207). Idempotent, so an exact retry of the receipt repeats it safely.
     sessions_dir = _session_files_dir(profile)
     await asyncio.to_thread(remove_session_files, sessions_dir, [str(sid) for sid in result.get('deleted_ids') or ()])
+    invalidate_profiles_sessions_cache()
     return result
 
 
@@ -1237,9 +1243,11 @@ async def rename_session_endpoint(session_id: str, body: SessionRename, request:
         if body.project_membership is None:
             raise HTTPException(status_code=400, detail='invalid_params')
         payload['project_membership'] = body.project_membership.model_dump(exclude_none=True)
-    return await _mutate_session_request(request, body.profile, session_id,
+    result = await _mutate_session_request(request, body.profile, session_id,
         request_id=body.request_id, expected_revision=body.expected_revision,
         expected_generation=body.expected_generation, operation='sidebar', payload=payload)
+    invalidate_profiles_sessions_cache()
+    return result
 
 
 def _compact_json(obj) -> str:
@@ -1297,6 +1305,7 @@ async def prune_sessions_endpoint(body: SessionPrune):
                **{key: value for key, value in (("source", source), *fields.items()) if value is not None}}
     from hermes_cli.web_server_sessions import _maintain_via_gateway_owner
     via_owner, result = await _maintain_via_gateway_owner(body.profile, {"filters": filters}, _prune_sessions, body)
+    invalidate_profiles_sessions_cache()
     if not via_owner:
         return result
 

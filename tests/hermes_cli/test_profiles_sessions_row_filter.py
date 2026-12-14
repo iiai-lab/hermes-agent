@@ -1,6 +1,19 @@
 """History reads filtered server-side: one answer instead of a client walk over every page (#165272)."""
 
+import pytest
 from starlette.testclient import TestClient
+
+
+@pytest.fixture(autouse=True)
+def _uncached_aggregate(_isolate_hermes_home):
+    """These tests write state.db directly between reads; the aggregate route's
+    singleflight TTL would otherwise serve a previous test's (or this test's own
+    pre-write) payload inside its window."""
+    from hermes_cli.web_routers import profiles
+
+    profiles._profiles_sessions_cache_clear()
+    yield
+    profiles._profiles_sessions_cache_clear()
 
 
 def test_profiles_sessions_search_and_cleanup_filters_match_rows_and_page_totals(_isolate_hermes_home):
