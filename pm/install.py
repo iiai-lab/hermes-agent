@@ -314,11 +314,19 @@ def _remove_downloads(store: Store, artifacts: list[dict]) -> None:
         _discard_entry(store, fetch_entry_name(artifact["sha256"]))
 
 
-def _entry_verified(package: Package, fact: dict, store: Store, target: str) -> bool:
-    """Explicit installs re-check realized bytes; startup keeps its cheap facts check."""
+def _entry_verified(package: Package, fact: dict, store: Store, target: str, *,
+                    probe: bool = True) -> bool:
+    """Explicit installs re-check realized bytes; startup keeps its cheap facts check.
+
+    ``probe=False`` checks the bytes by digest only: a sealed store's programs cannot be
+    executed by a process outside the package on Windows (EPERM), so a copy from it skips
+    the source probe and the staged copy is probed after copying instead.
+    """
     entry = store.entry(fact["entry"])
     try:
-        return not package.verify(entry, target) and digest_matches(entry, fact.get("digest"))
+        if probe and package.verify(entry, target):
+            return False
+        return digest_matches(entry, fact.get("digest"))
     except OSError:
         return False
 
@@ -461,10 +469,13 @@ def _copy_verified_source(
 ) -> str:
     source_facts, source_store = copy_from
     source = source_facts.get(package.name)
+    # A sealed store's programs cannot be executed from outside the package on Windows
+    # (EPERM), so its bytes are the source check; the staged copy is probed below.
+    sealed_source = sealed() and source_store.root == _store().root
     if not source_verified and (
         not source_facts.installed(package.name, version, source_store.root,
                                    _identity(lockfile, package.name, target))
-        or not _entry_verified(package, source, source_store, target)
+        or not _entry_verified(package, source, source_store, target, probe=not sealed_source)
     ):
         raise InstallError(package.name, "bundled copy source failed verification")
     shutil.copytree(source_store.entry(source["entry"]), staged, symlinks=True)
@@ -1333,12 +1344,20 @@ def activate(*, allow_incomplete: bool = False) -> list[str]:
 
 def store_first_path(path: str) -> str:
     """``path`` with the installed store's tool dirs moved to the front, for
-    Hermes's own children whose PATH gets other dirs prepended after activate."""
+    Hermes's own children whose PATH gets other dirs prepended after activate.
+
+    On a sealed Windows payload a child whose own executable lives outside the package
+    cannot start a packaged exe (EPERM), so the front dirs are PM's writable copies
+    (:func:`pm.user_facing.copies`) and the packaged dirs are dropped even when inherited.
+    """
     import os
 
-    dirs = _store_path_dirs()
-    if not dirs:
+    from pm.user_facing import copies
+
+    packaged = _store_path_dirs()
+    if not packaged:
         return path
-    store = {d.lower() for d in dirs}
+    dirs = copies(packaged)
+    store = {d.lower() for d in (*packaged, *dirs)}
     rest = [p for p in path.split(os.pathsep) if p and p.lower() not in store]
     return os.pathsep.join([*dirs, *rest])
