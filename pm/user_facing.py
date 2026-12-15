@@ -9,9 +9,10 @@ through PM (``pm.env_for``, ``pm.installed_package``).
 A sealed Windows payload's store sits under ``WindowsApps``. In the process tree that the
 app's execution alias starts, a program whose own executable is outside the package cannot
 start one inside it: cmd.exe running npm's ``npx.cmd`` gets "Access is denied" from the
-packaged ``node.exe``, and a venv's ``Scripts\\python.exe`` redirector exits 101 when it
-starts the packaged Python. A copy of the same files outside the package starts without
-error, so there :func:`copies` swaps those dirs for PM's verified copies.
+packaged ``node.exe``, a venv's ``Scripts\\python.exe`` redirector exits 101 when it starts
+the packaged Python, and a node.exe outside the package gets EPERM spawning the packaged
+``git.exe`` by a bare name. A copy of the same files outside the package starts without
+error, so there :func:`copies` swaps the packaged store dirs on PATH for PM's verified copies.
 """
 from __future__ import annotations
 
@@ -20,9 +21,6 @@ import os
 from pathlib import Path
 
 LOG = logging.getLogger(__name__)
-
-# Packages whose packaged dirs a sealed Windows payload swaps for writable copies.
-COPIED = ("npm", "node", "python")
 
 
 def applies() -> bool:
@@ -106,14 +104,25 @@ def _copy_dirs(name: str) -> list[str]:
 
 
 def copies(dirs: list[str]) -> list[str]:
-    """*dirs* with each packaged npm, node and python dir swapped for its writable copy on a
-    sealed Windows payload. A packaged dir stays when PM may not copy it (lazy installs off)."""
+    """*dirs* with each packaged store tool dir swapped for its writable copy on a sealed
+    Windows payload. A packaged dir stays when PM may not copy it (lazy installs off)."""
     if not applies():
         return list(dirs)
+    from pm.install import _facts, _lockfile, _store
+
+    # Every store tool that puts dirs on PATH, not only the terminal's npm/node/python: a
+    # child spawned by a program outside the package resolves a bare name (git, rg, gh) to
+    # the first PATH dir and cannot start anything inside the package.
+    facts, store = _facts(), _store()
+    wanted = {os.path.normcase(d) for d in dirs}
     swap: dict[str, list[str]] = {}
-    for name in COPIED:
-        sealed = _sealed_dirs(name)
-        copied = _copy_dirs(name) if sealed else []
+    for name in _lockfile().names():
+        if not facts.installed(name, None, store.root):
+            continue
+        sealed = _dirs(facts, store, name)
+        if not sealed or wanted.isdisjoint(os.path.normcase(d) for d in sealed):
+            continue
+        copied = _copy_dirs(name)
         if copied:
             swap.update((os.path.normcase(d), copied) for d in sealed)
     return list(dict.fromkeys(c for d in dirs for c in swap.get(os.path.normcase(d), [d])))

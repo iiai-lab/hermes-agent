@@ -81,6 +81,94 @@ def test_a_sealed_windows_payload_swaps_packaged_tools_for_writable_copies(tmp_p
     assert copies([bins["node"][shipped]]) == [bins["node"][writable]]
 
 
+def test_a_sealed_source_that_cannot_be_executed_still_copies_to_the_writable_store(tmp_path, monkeypatch):
+    """A process outside WindowsApps gets EPERM executing in it, so a sealed copy source is
+    checked by digest; the copy is probed once staged in the writable store."""
+    from pm import paths, registry
+    from pm.lock import Facts, Lockfile
+    from pm.packages import Gh
+    from pm.store import current_target, tree_digest
+
+    shipped, writable = tmp_path / "payload" / "tools", tmp_path / "home" / "tools"
+    shipped.parent.mkdir(parents=True)
+    (shipped.parent / "manifest.json").write_text("{}")
+    target, digest = current_target(), "6" * 64
+    lock, facts = Lockfile(tmp_path / "lock.json"), Facts(shipped / "facts.json")
+    package, probed = Gh(), []
+
+    def verify(entry, target):
+        probed.append(entry)
+        return "could not exec (Access is denied)" if entry.is_relative_to(shipped) else ""
+
+    package.verify = verify
+    monkeypatch.setitem(registry._packages, package.name, package)
+    lock.set_pin(package.name, "test", {target: {"url": "https://test.invalid", "sha256": digest}})
+    entry = shipped / package.store_entry("test", target)
+    binary = package.binary(entry, target)
+    assert binary is not None
+    binary.parent.mkdir(parents=True)
+    binary.write_bytes(b"pinned gh")
+    facts.record(package.name, "test", entry.name, package.env(entry, target), shipped,
+                 target=target, artifacts=[digest], digest=tree_digest(entry))
+    lock.save()
+    monkeypatch.setattr(paths, "lockfile_path", lambda: lock.path)
+    monkeypatch.setattr(paths, "store_root", lambda: shipped)
+    monkeypatch.setattr(paths, "writable_store_root", lambda: writable)
+    monkeypatch.setattr(pm.user_facing, "applies", lambda: True)
+    monkeypatch.setattr(pm.install, "lazy_installs_allowed", lambda: True)
+
+    location = pm.user_facing.writable_copy(package.name)
+    assert location is not None
+    assert os.path.samefile(location[1].root, writable)
+    assert (writable / entry.name).is_dir()
+    assert probed and all(p.is_relative_to(location[1].root) for p in probed)
+
+
+def test_store_first_path_uses_writable_copies_on_a_sealed_windows_payload(tmp_path, monkeypatch):
+    """activate's store-first PATH must lead with runnable copies for every store tool.
+
+    A node.exe outside the package resolved a bare ``git`` to the packaged dir on PATH and
+    got EPERM; leading with the writable copy lets the spawn resolve an exe it can start.
+    """
+    from pm import paths, registry
+    from pm.lock import Facts, Lockfile
+    from pm.packages import Gh, Nodejs
+    from pm.store import current_target, tree_digest
+    from pm.user_facing import copies
+
+    shipped, writable = tmp_path / "payload" / "tools", tmp_path / "home" / "tools"
+    target, digest = current_target(), "5" * 64
+    lock, facts = Lockfile(tmp_path / "lock.json"), Facts(shipped / "facts.json")
+    bins = {}
+    for package in (Nodejs(), Gh()):
+        package.verify = lambda entry, target: ""
+        monkeypatch.setitem(registry._packages, package.name, package)
+        lock.set_pin(package.name, "test", {target: {"url": "https://test.invalid", "sha256": digest}})
+        entry = shipped / package.store_entry("test", target)
+        binary = package.binary(entry, target)
+        assert binary is not None
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"pinned " + package.name.encode())
+        facts.record(package.name, "test", entry.name, package.env(entry, target), shipped,
+                     target=target, artifacts=[digest], digest=tree_digest(entry))
+        bins[package.name] = {root: str(package.binary(root / entry.name, target).parent)
+                              for root in (shipped, writable)}
+    lock.save()
+    monkeypatch.setattr(paths, "lockfile_path", lambda: lock.path)
+    monkeypatch.setattr(paths, "store_root", lambda: shipped)
+    monkeypatch.setattr(paths, "writable_store_root", lambda: writable)
+    monkeypatch.setattr(pm.user_facing, "applies", lambda: True)
+    monkeypatch.setattr(pm.install, "lazy_installs_allowed", lambda: True)
+    path = os.pathsep.join([bins["node"][shipped], bins["gh"][shipped], "/usr/bin"])
+
+    # gh is not one of the terminal's three special-cased tools: every store dir swaps.
+    assert copies([bins["gh"][shipped]]) == [bins["gh"][writable]]
+    parts = pm.install.store_first_path(path).split(os.pathsep)
+    assert parts[-1] == "/usr/bin"
+    assert len(parts) == 3
+    assert set(parts[:-1]) == {bins["node"][writable], bins["gh"][writable]}
+
+
 def _seed_sealed_and_writable_python(tmp_path, monkeypatch, *, shipped_bytes: bytes, writable_bytes: bytes):
     """Seed a sealed payload store and a pre-existing writable store for the same Python pin."""
     from pm import paths, registry
