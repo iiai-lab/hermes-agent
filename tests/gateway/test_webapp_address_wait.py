@@ -4,7 +4,8 @@ A tailnet (Tailscale/Headscale/WireGuard) address, or a DHCP lease, is assigned 
 reports ready, so a gateway that starts with ``webapp.host`` set to it can lose the first bind with
 EADDRNOTAVAIL. Without a retry the gateway keeps running with the Webapp off and nothing ever tries again:
 no crash, so no ``Restart=`` policy fires. The wait is bounded, and every other bind failure still reports
-at once.
+at once. When the wait itself runs out, a background late-bind retry keeps trying the bind (and swaps the
+private fallback listener for the Webapp's once it succeeds), for as long as the gateway runs.
 """
 import asyncio
 import errno
@@ -528,3 +529,277 @@ def test_only_a_supervised_gateway_waits_for_the_address(monkeypatch, tmp_path, 
     asyncio.run(run_bootstrap._start_gateway_listener_and_runner(runner, [False], idle_exit=idle_exit))
     assert len(binds) == webapp_binds
     assert runner.webapp_status["state"] == state
+
+
+# --- the late-bind retry: the startup wait ran out, but the address can still land minutes later ---
+
+
+def _late_retry_env(monkeypatch, tmp_path):
+    """A webapp home on a specific address, with the late-bind retry's intervals made tiny."""
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "config.yaml").write_text(
+        "webapp:\n  enabled: true\n  host: 100.64.0.5\n  port: 9119\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(run_runtime_listener, "_WEBAPP_ADDRESS_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(run_runtime_listener, "WEBAPP_LATE_BIND_RETRY_FIRST_DELAY", 0.01)
+    monkeypatch.setattr(run_runtime_listener, "WEBAPP_LATE_BIND_RETRY_MAX_DELAY", 0.02)
+    monkeypatch.setattr(run_runtime_listener, "WEBAPP_LATE_BIND_GIVE_UP_SECONDS", 5.0)
+    return home
+
+
+def _runner(home):
+    return types.SimpleNamespace(
+        session_runtime_descriptor={},
+        session_authorities=[],
+        session_control_server=GatewayControlServer(home),
+    )
+
+
+def test_a_late_address_is_picked_up_by_the_background_retry(monkeypatch, tmp_path, caplog):
+    """The startup wait runs out, the fallback serves, the address lands, and the retry swaps it in."""
+    home = _late_retry_env(monkeypatch, tmp_path)
+    interface_ready = [False]
+    first_absent_check = asyncio.Event()
+
+    def interface(host):
+        if not interface_ready[0]:
+            first_absent_check.set()
+        return interface_ready[0]
+
+    monkeypatch.setattr("hermes_platform.host.facts.has_interface_address", interface)
+    binds, stopped = [], []
+
+    async def start(r, *, host="127.0.0.1", port=0, webapp=None):
+        if webapp is not None:
+            binds.append(("webapp", host, port))
+            if not interface_ready[0]:
+                raise OSError(errno.EADDRNOTAVAIL, "address not assigned to an interface")
+            return types.SimpleNamespace(api_origin=f"http://127.0.0.1:{port}")
+        binds.append(("private", host, port))
+        return types.SimpleNamespace(api_origin="http://127.0.0.1:50001")
+
+    async def stop(handle):
+        stopped.append(handle)
+
+    monkeypatch.setattr(run_api, "start_gateway_api", start)
+    monkeypatch.setattr(run_api, "stop_gateway_api", stop)
+    runner = _runner(home)
+
+    async def run_scenario():
+        await run_runtime_listener.start_gateway_runtime_api(runner, address_wait=0.05)
+        assert runner.webapp_status["state"] == "unavailable"
+        await asyncio.wait_for(first_absent_check.wait(), 5)
+        interface_ready[0] = True
+        await asyncio.wait_for(runner._webapp_late_bind_retry_task, 5)
+
+    with caplog.at_level(logging.DEBUG, logger="gateway.run_runtime"):
+        asyncio.run(run_scenario())
+
+    assert runner.webapp_status == {
+        "state": "serving", "url": "http://127.0.0.1:9119", "reason": None,
+        "address": "http://100.64.0.5:9119",
+    }
+    assert runner.session_api.api_origin == "http://127.0.0.1:9119"
+    assert runner.session_runtime_descriptor["api_origin"] == "http://127.0.0.1:9119"
+    kinds = [kind for kind, _, _ in binds]
+    assert kinds[0] == "webapp", "the startup wait tried the Webapp first"
+    assert kinds.count("private") == 1, "exactly one fallback listener served in between"
+    assert kinds[-1] == "webapp", "the retry bound the Webapp last"
+    assert len(stopped) == 1, "the fallback listener stopped when the swap succeeded"
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("late-bind retry keeps trying" in m for m in messages)
+    assert any("bound on the late-bind retry" in m for m in messages)
+
+
+def test_shutdown_stops_the_late_bind_retry(monkeypatch, tmp_path):
+    home = _late_retry_env(monkeypatch, tmp_path)
+    monkeypatch.setattr("hermes_platform.host.facts.has_interface_address", lambda host: False)
+    binds = []
+
+    async def start(r, *, host="127.0.0.1", port=0, webapp=None):
+        if webapp is not None:
+            binds.append("webapp")
+            raise OSError(errno.EADDRNOTAVAIL, "address not assigned to an interface")
+        binds.append("private")
+        return types.SimpleNamespace(api_origin="http://127.0.0.1:50001")
+
+    monkeypatch.setattr(run_api, "start_gateway_api", start)
+    runner = _runner(home)
+    shutdown = asyncio.Event()
+    runner._shutdown_event = shutdown
+
+    async def run_scenario():
+        await run_runtime_listener.start_gateway_runtime_api(runner, address_wait=0.0)
+        assert not runner._webapp_late_bind_retry_task.done()
+        shutdown.set()
+        await asyncio.wait_for(runner._webapp_late_bind_retry_task, 5)
+        assert not runner._webapp_late_bind_retry_task.cancelled()
+
+    asyncio.run(run_scenario())
+    assert binds == ["webapp", "private"], "the shutdown ended the retry before its first check"
+    assert runner.webapp_status["state"] == "unavailable"
+
+
+def test_a_busy_port_at_late_bind_time_stops_the_retry(monkeypatch, tmp_path, caplog):
+    """An address that arrives while another process holds the port: the retry reports and stops."""
+    home = _late_retry_env(monkeypatch, tmp_path)
+    monkeypatch.setattr("hermes_platform.host.facts.has_interface_address", lambda host: True)
+    binds, stopped = [], []
+
+    async def start(r, *, host="127.0.0.1", port=0, webapp=None):
+        if webapp is not None:
+            binds.append(("webapp", host, port))
+            if len(binds) == 1:
+                raise OSError(errno.EADDRNOTAVAIL, "address not assigned to an interface")
+            raise OSError(errno.EADDRINUSE, "Address already in use")
+        binds.append(("private", host, port))
+        return types.SimpleNamespace(api_origin="http://127.0.0.1:50001")
+
+    async def stop(handle):
+        stopped.append(handle)
+
+    monkeypatch.setattr(run_api, "start_gateway_api", start)
+    monkeypatch.setattr(run_api, "stop_gateway_api", stop)
+    runner = _runner(home)
+
+    async def run_scenario():
+        await run_runtime_listener.start_gateway_runtime_api(runner, address_wait=0.0)
+        await asyncio.wait_for(runner._webapp_late_bind_retry_task, 5)
+
+    with caplog.at_level(logging.INFO, logger="gateway.run_runtime"):
+        asyncio.run(run_scenario())
+
+    assert binds == [("webapp", "100.64.0.5", 9119), ("private", "127.0.0.1", 0),
+                     ("webapp", "100.64.0.5", 9119), ("private", "127.0.0.1", 0)]
+    assert len(stopped) == 1, "the swap stopped the fallback listener once"
+    assert runner.webapp_status == {
+        "state": "unavailable", "url": None,
+        "reason": "could not listen on 100.64.0.5:9119 (Address already in use)",
+    }
+    assert runner.session_api.api_origin == "http://127.0.0.1:50001", "the private listener came back"
+    assert any("late-bind retry stopped" in r.getMessage() for r in caplog.records)
+
+
+def test_an_address_vanishing_mid_swap_keeps_the_retry_going(monkeypatch, tmp_path):
+    home = _late_retry_env(monkeypatch, tmp_path)
+    monkeypatch.setattr("hermes_platform.host.facts.has_interface_address", lambda host: True)
+    binds, stopped, webapp_calls = [], [], []
+
+    async def start(r, *, host="127.0.0.1", port=0, webapp=None):
+        if webapp is not None:
+            webapp_calls.append(host)
+            if len(webapp_calls) <= 2:  # the startup attempt and the first retry both miss the address
+                raise OSError(errno.EADDRNOTAVAIL, "address not assigned to an interface")
+            return types.SimpleNamespace(api_origin=f"http://127.0.0.1:{port}")
+        binds.append("private")
+        return types.SimpleNamespace(api_origin="http://127.0.0.1:50001")
+
+    async def stop(handle):
+        stopped.append(handle)
+
+    monkeypatch.setattr(run_api, "start_gateway_api", start)
+    monkeypatch.setattr(run_api, "stop_gateway_api", stop)
+    runner = _runner(home)
+
+    async def run_scenario():
+        await run_runtime_listener.start_gateway_runtime_api(runner, address_wait=0.0)
+        await asyncio.wait_for(runner._webapp_late_bind_retry_task, 5)
+
+    asyncio.run(run_scenario())
+    assert len(webapp_calls) == 3, "startup, a mid-swap miss, then the success"
+    assert len(binds) == 2, "the fallback listener and its restore after the failed swap"
+    assert len(stopped) == 2, "each failed swap stopped the private listener it replaced"
+    assert runner.webapp_status == {
+        "state": "serving", "url": "http://127.0.0.1:9119", "reason": None,
+        "address": "http://100.64.0.5:9119",
+    }
+
+
+def test_the_late_bind_retry_gives_up_after_its_deadline(monkeypatch, tmp_path, caplog):
+    home = _late_retry_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(run_runtime_listener, "WEBAPP_LATE_BIND_GIVE_UP_SECONDS", 0.05)
+    monkeypatch.setattr("hermes_platform.host.facts.has_interface_address", lambda host: False)
+    binds = []
+
+    async def start(r, *, host="127.0.0.1", port=0, webapp=None):
+        if webapp is not None:
+            binds.append("webapp")
+            raise OSError(errno.EADDRNOTAVAIL, "address not assigned to an interface")
+        binds.append("private")
+        return types.SimpleNamespace(api_origin="http://127.0.0.1:50001")
+
+    monkeypatch.setattr(run_api, "start_gateway_api", start)
+    runner = _runner(home)
+
+    async def run_scenario():
+        await run_runtime_listener.start_gateway_runtime_api(runner, address_wait=0.0)
+        await asyncio.wait_for(runner._webapp_late_bind_retry_task, 5)
+
+    with caplog.at_level(logging.INFO, logger="gateway.run_runtime"):
+        asyncio.run(run_scenario())
+
+    assert binds == ["webapp", "private"], "a dark address costs no late bind attempt"
+    assert runner.webapp_status["state"] == "unavailable"
+    assert runner.session_api is not None, "the fallback listener keeps serving"
+    messages = [(r.levelno, r.getMessage()) for r in caplog.records]
+    assert any(level == logging.WARNING and "never appeared within" in m for level, m in messages)
+    assert any("late-bind retry keeps trying" in m for _, m in messages)
+
+
+def test_a_busy_port_fallback_arms_no_late_bind_retry(monkeypatch, tmp_path):
+    home = _late_retry_env(monkeypatch, tmp_path)
+    binds = []
+
+    async def start(r, *, host="127.0.0.1", port=0, webapp=None):
+        if webapp is not None:
+            binds.append("webapp")
+            raise OSError(errno.EADDRINUSE, "Address already in use")
+        binds.append("private")
+        return types.SimpleNamespace(api_origin="http://127.0.0.1:50001")
+
+    monkeypatch.setattr(run_api, "start_gateway_api", start)
+    runner = _runner(home)
+    asyncio.run(run_runtime_listener.start_gateway_runtime_api(runner, address_wait=0.0))
+    assert binds == ["webapp", "private"]
+    assert not hasattr(runner, "_webapp_late_bind_retry_task"), "a held port is not waited out twice"
+
+
+def test_a_loopback_host_fallback_arms_no_late_bind_retry(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "config.yaml").write_text(
+        "webapp:\n  enabled: true\n  host: '::1'\n  port: 9119\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(run_runtime_listener, "_WEBAPP_ADDRESS_POLL_SECONDS", 0.01)
+    binds = []
+
+    async def start(r, *, host="127.0.0.1", port=0, webapp=None):
+        if webapp is not None:
+            binds.append("webapp")
+            raise OSError(errno.EADDRNOTAVAIL, "Cannot assign requested address")
+        binds.append("private")
+        return types.SimpleNamespace(api_origin="http://127.0.0.1:50001")
+
+    monkeypatch.setattr(run_api, "start_gateway_api", start)
+    runner = _runner(home)
+    asyncio.run(run_runtime_listener.start_gateway_runtime_api(runner, address_wait=5.0))
+    assert binds == ["webapp", "private"]
+    assert not hasattr(runner, "_webapp_late_bind_retry_task")
+
+
+def test_armed_twice_starts_only_one_retry(monkeypatch, tmp_path):
+    home = _late_retry_env(monkeypatch, tmp_path)
+    runner = _runner(home)
+    api = types.SimpleNamespace(start_gateway_api=None, ListenerAddressError=run_api.ListenerAddressError)
+
+    async def run_scenario():
+        run_runtime_listener._arm_webapp_late_bind_retry(api, runner, host="100.64.0.5", port=9119, webapp="mount")
+        first = runner._webapp_late_bind_retry_task
+        run_runtime_listener._arm_webapp_late_bind_retry(api, runner, host="100.64.0.5", port=9119, webapp="mount")
+        assert runner._webapp_late_bind_retry_task is first
+        first.cancel()
+
+    asyncio.run(run_scenario())

@@ -720,13 +720,26 @@ def publish_gateway_runtime_ready(runner):
 async def wait_gateway_runtime(runner):
     """A vanished interactive listener is fatal, not a healthy headless runtime."""
     shutdown = asyncio.create_task(runner.wait_for_shutdown())
-    listener = runner.session_api.task
     try:
-        done, _ = await asyncio.wait({shutdown, listener}, return_when=asyncio.FIRST_COMPLETED)
-        if listener in done and not runner._draining:
-            runner.session_runtime_descriptor.update(state='failed', capabilities=[])
-            error = None if listener.cancelled() else listener.exception()
-            raise RuntimeError('gateway session API stopped unexpectedly') from error
+        while True:
+            session_api = runner.session_api
+            listener = session_api.task if session_api is not None else None
+            if listener is None or (listener.done() and runner.session_api is not session_api):
+                # The Webapp late-bind retry owns the listeners right now — it clears session_api
+                # between them and republishes the replacement (gateway/run_runtime_listener.py).
+                # Wait for the next one instead of judging the gap a vanished listener.
+                if shutdown.done():
+                    break
+                await asyncio.wait({shutdown}, timeout=0.05)
+                continue
+            done, _ = await asyncio.wait({shutdown, listener}, return_when=asyncio.FIRST_COMPLETED)
+            if listener in done and runner.session_api is not session_api:
+                continue  # replaced on purpose (the late Webapp bind): watch the replacement
+            if listener in done and not runner._draining:
+                runner.session_runtime_descriptor.update(state='failed', capabilities=[])
+                error = None if listener.cancelled() else listener.exception()
+                raise RuntimeError('gateway session API stopped unexpectedly') from error
+            break
         await shutdown
     finally:
         if not shutdown.done():
