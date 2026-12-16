@@ -3,6 +3,7 @@ import asyncio
 import faulthandler
 import os
 import sys
+import types
 
 import pytest
 
@@ -103,3 +104,65 @@ async def test_listener_failure_stops_bootstrap_background_threads(monkeypatch):
         stopped.set()
         for thread in threads:
             thread.join(timeout=2)
+
+
+# --- the Webapp late-bind retry swaps the listeners (gateway/run_runtime_listener.py): the
+# --- supervisor must read the swap as deliberate, not as a vanished listener
+
+
+def _swap_runner(shutdown, serve_gate, *, draining=False):
+    async def wait_for_shutdown():
+        await shutdown.wait()
+
+    return types.SimpleNamespace(_draining=draining, session_runtime_descriptor={},
+                                 wait_for_shutdown=wait_for_shutdown, session_api=None)
+
+
+async def _serve_until(gate):
+    await gate.wait()
+
+
+@pytest.mark.asyncio
+async def test_a_late_webapp_bind_swap_is_not_a_vanished_listener():
+    from gateway import run_runtime
+
+    shutdown, old_gate = asyncio.Event(), asyncio.Event()
+    runner = _swap_runner(shutdown, old_gate)
+    # The watcher parks on the first listener's task before anything else happens.
+    first = asyncio.create_task(_serve_until(old_gate))
+    runner.session_api = types.SimpleNamespace(task=first)
+    waiter = asyncio.create_task(run_runtime.wait_gateway_runtime(runner))
+    await asyncio.sleep(0)
+    runner.session_api = None          # the late-bind retry clears the slot for its swap
+    old_gate.set()                     # the old listener ends mid-swap
+    new_gate = asyncio.Event()
+    second = asyncio.create_task(_serve_until(new_gate))
+    runner.session_api = types.SimpleNamespace(task=second)   # the retry republishes the Webapp's
+    shutdown.set()                     # shutdown lands once the swap is done
+    await asyncio.wait_for(waiter, 5)  # no RuntimeError: the gap was a swap, not a fault
+    for task in (first, second):
+        task.cancel()
+    await asyncio.gather(first, second, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('draining', [False, True])
+async def test_an_unreplaced_listener_death_stays_fatal(draining):
+    from gateway import run_runtime
+
+    shutdown, gate = asyncio.Event(), asyncio.Event()
+    runner = _swap_runner(shutdown, gate, draining=draining)
+    listener = asyncio.create_task(_serve_until(gate))
+    runner.session_api = types.SimpleNamespace(task=listener)
+    waiter = asyncio.create_task(run_runtime.wait_gateway_runtime(runner))
+    await asyncio.sleep(0)
+    gate.set()
+    if draining:
+        shutdown.set()
+        await asyncio.wait_for(waiter, 5)
+    else:
+        with pytest.raises(RuntimeError, match='session API stopped unexpectedly'):
+            await asyncio.wait_for(waiter, 5)
+        assert runner.session_runtime_descriptor == {'state': 'failed', 'capabilities': []}
+    listener.cancel()
+    await asyncio.gather(listener, return_exceptions=True)
