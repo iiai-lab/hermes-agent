@@ -52,6 +52,7 @@ from gateway.response_filters import storage_failure_reply
 from gateway.run_resume_evidence import unanswered_tool_calls_record
 from hermes_cli.fallback_config import pre_agent_fallback_notice
 from gateway.turn_executor import drain_workers
+from tui_gateway.loop_noise import _is_benign_teardown
 
 # Per-session AIAgent cache bounds (agents are heavy); see _enforce_agent_cache_cap/_session_housekeeping_watcher.
 _AGENT_CACHE_MAX_SIZE = 128
@@ -536,11 +537,18 @@ def _gateway_loop_exception_handler(
     """Loop-level safety net for transient network errors (installed once by ``start_gateway``).
 
     Logs WARNING with traceback; non-transient errors go to the default handler so real bugs surface.
+    A peer hangup raised from ``_call_connection_lost`` (a WS client reset: WinError 10054, one traceback
+    per pending socket) is one debug line.
 
     Catches the ``telegram.error.TimedOut`` crash class (issues #31066 / #31110) and any peer transient
     network error before it can kill the gateway process.
     """
     exc = context.get("exception")
+    # Judged here, not via ``install_loop_noise_filter``: a later ``set_exception_handler`` drops that
+    # filter while its installed flag stays set.
+    if _is_benign_teardown(context):
+        logger.debug("ws peer hangup during teardown (suppressed): %s", exc)
+        return
     if exc is not None and _is_transient_network_error(exc):
         task = context.get("future") or context.get("task")
         task_name = ""
