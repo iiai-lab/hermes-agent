@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import uuid
 from dataclasses import fields, replace
 from datetime import datetime
@@ -38,7 +39,7 @@ from agent.credential_pool.providers import (
     _norm_url,
     custom_provider_pool_key_candidates,
 )
-from agent.credential_pool_selection import seen_in_store
+from agent.credential_pool_selection import TokenBases, seen_in_store
 from agent.credential_sources import adopt_claude_code_login_enabled
 from hermes_cli.auth import (
     PROVIDER_REGISTRY,
@@ -51,8 +52,9 @@ from hermes_cli.auth_oauth_grants import (
     owned_profile_reads_root_state,
     uses_single_use_refresh_grants,
 )
+from hermes_cli.build_memo import current_build_memo, secret_scope_memo_key
 from hermes_cli.config import get_env_value_prefer_dotenv
-from hermes_constants import OPENROUTER_BASE_URL
+from hermes_constants import OPENROUTER_BASE_URL, hermes_home_key
 
 logger = logging.getLogger("agent.credential_pool")
 
@@ -620,8 +622,37 @@ def hydrate_pool_rows(provider: str, entries: list[PooledCredential], disk_ids: 
     return changed, owns_provider
 
 
-def load_pool(provider: str) -> CredentialPool:
-    provider = (provider or "").strip().lower()
+def _clone_pool(src: CredentialPool) -> CredentialPool:
+    """Return a per-caller CredentialPool copy so shared build-memo state cannot alias."""
+    clone = CredentialPool.__new__(CredentialPool)
+    clone.provider = src.provider
+    clone._entries = [replace(entry, extra=dict(entry.extra)) for entry in src._entries]
+    clone._current_id = None
+    clone._borrowed_root_ids = set(src._borrowed_root_ids)
+    pairs = src._persisted_token_pairs
+    if isinstance(pairs, TokenBases):
+        clone._persisted_token_pairs = TokenBases(dict(pairs), dict(pairs.fingerprints))
+    else:
+        clone._persisted_token_pairs = dict(pairs)
+    clone._store_seen = dict(src._store_seen) if src._store_seen is not None else None
+    clone._strategy = src._strategy
+    clone._lock = threading.RLock()
+    clone._active_leases = {}
+    clone._max_concurrent = src._max_concurrent
+    clone._last_no_entries_log_at = None
+    clone._unmatched_rotation_streak = 0
+    return clone
+
+
+def _pool_memo_scope_key(memo) -> tuple:
+    try:
+        global_path = str(auth_mod._global_auth_file_path() or "")
+    except (OSError, RuntimeError, AttributeError, ValueError):
+        global_path = ""
+    return (secret_scope_memo_key(memo, hermes_home_key), global_path)
+
+
+def _load_pool_uncached(provider: str) -> CredentialPool:
     if uses_single_use_refresh_grants(provider):
         # One-time heal for installs that forked this grant across profiles
         # before the clone-strip / root write-through existed (#100339).
@@ -669,3 +700,17 @@ def load_pool(provider: str) -> CredentialPool:
         if not owns_provider:
             pool._borrowed_root_ids = set(disk_ids)
     return pool
+
+
+def load_pool(provider: str) -> CredentialPool:
+    slug = (provider or "").strip().lower()
+    memo = current_build_memo()
+    if memo is None:
+        return _load_pool_uncached(slug)
+    key = (slug, _pool_memo_scope_key(memo))
+    return memo.get_or_compute(
+        "pool",
+        key,
+        lambda: _load_pool_uncached(slug),
+        copy_fn=_clone_pool,
+    )

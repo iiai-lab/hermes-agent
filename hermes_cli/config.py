@@ -37,28 +37,18 @@ from hermes_cli.left_core_migration import profile_env_names as _left_core_profi
 from hermes_cli.secret_prompt import masked_secret_prompt
 # Managed-mode, container and HERMES_UID/GID policy live in hermes_constants (import-safe);
 # re-exported here so existing callers/patch targets keep working.
-from hermes_constants import (
-    _IGNORED_MANAGED_VALUES, _LEGACY_MANAGED_SYSTEM, _MANAGED_FALSE_VALUES, _MANAGED_TRUE_VALUES,
-    _chown_to_hermes_uid, _container_or_chmod_skipped, _resolve_hermes_uid_gid,
-    apply_secure_dir_policy, get_managed_system)
+from hermes_constants import (_IGNORED_MANAGED_VALUES, _LEGACY_MANAGED_SYSTEM, _MANAGED_FALSE_VALUES, _MANAGED_TRUE_VALUES, _chown_to_hermes_uid, _container_or_chmod_skipped, _resolve_hermes_uid_gid, apply_secure_dir_policy, get_managed_system)
 # Re-export from hermes_constants — canonical definition lives there.
 from hermes_constants import LAUNCH_ONLY_ENV_KEYS, get_hermes_home, is_launch_only_env_key, get_process_hermes_home
 from utils import atomic_replace, fast_safe_load, file_cache_version, file_signature, mkstemp_beside
 from hermes_cli.config_set_scalars import _SCALAR_WORDS, _coerce_float, _coerce_int, _legacy_boolean_word, _quoted_bool
 from hermes_cli.config_issues import ConfigIssue, _issue
 from hermes_cli.config_env_refs import _env_ref_lookup, env_snapshot_current, one_override_scope_per_read, process_env_key
-from hermes_cli.config_credential_values import (
-    _check_non_ascii_credential, normalize_env_value_for_write, refuse_redacted_config_credentials)
-from hermes_cli.config_backend import (
-    ConfigWriteError, config_cache_version, config_destination, config_exists, file_mode_manager,
-    get_config_backend, path_write_lock as _path_write_lock, probe_config_readable, read_config_doc, refuse_ignored_write,
-    supports_file_tooling, user_config_ignored, versioned_cache_entry, versioned_cache_value,
-    write_config_document)
-from hermes_cli.config_read_errors import (
-    _CONFIG_PARSE_FAILURES, EmptyConfigRead, FailedConfigRead,
-    _mark_empty_read_saved, _refuse_empty_read_overwrite, _refuse_failed_read, _refuse_overwrite,
-    _warn_config_parse_failure, _yaml_error_details, _yaml_error_location, section_mapping)
+from hermes_cli.config_credential_values import _check_non_ascii_credential, normalize_env_value_for_write, refuse_redacted_config_credentials
+from hermes_cli.config_backend import (ConfigWriteError, config_cache_version, config_destination, config_exists, file_mode_manager, get_config_backend, path_write_lock as _path_write_lock, probe_config_readable, read_config_doc, refuse_ignored_write, supports_file_tooling, user_config_ignored, versioned_cache_entry, versioned_cache_value, write_config_document)
+from hermes_cli.config_read_errors import (_CONFIG_PARSE_FAILURES, EmptyConfigRead, FailedConfigRead, _mark_empty_read_saved, _refuse_empty_read_overwrite, _refuse_failed_read, _refuse_overwrite, _warn_config_parse_failure, _yaml_error_details, _yaml_error_location, section_mapping)
 from hermes_cli.config_store import ConfigLayer, ConfigStore, OnReadError, _merge_user_config_into
+from hermes_cli.build_memo import current_build_memo, invalidate_build_memo, secret_scope_memo_key
 from hermes_cli.profile_env import invalidate_env_file_cache, load_env_file
 
 logger = logging.getLogger(__name__)
@@ -2170,6 +2160,7 @@ def invalidate_env_cache() -> None:
     """Drop the ``.env`` memo so the next ``load_env()`` sees a write even on coarse-mtime filesystems
     (save_env_value / remove_env_value / sanitize_env_file call this)."""
     invalidate_env_file_cache()
+    invalidate_build_memo("env", "secret_snapshot", "pool")
 
 
 def _sanitize_env_lines(lines: list) -> list:
@@ -2325,6 +2316,7 @@ def _publish_env_value(key: str, value: Optional[str]) -> None:
             target.pop(key, None)
         else:
             target[key] = value
+    invalidate_build_memo("env", "secret_snapshot", "pool")
 
 
 def env_write_refusal(key: str, action: str) -> Optional[str]:
@@ -2507,8 +2499,12 @@ def get_env_value_prefer_dotenv(key: str) -> Optional[str]:
     """``key`` from the current profile's secret snapshot (``hermes_cli.secret_snapshot``: the load's precedence,
     so a deliberate ``.env`` edit beats a stale value inherited from the parent shell); else the scoped environ."""
     from hermes_cli.secret_snapshot import current_profile_secret_snapshot, prefer_profile_value
-    load_env()  # notes the profile's redaction policy for the log formatter (``_note_policy``)
-    return prefer_profile_value(key, current_profile_secret_snapshot().values, _scoped_environ_get)
+    from hermes_constants import hermes_home_key
+    _load_snapshot = lambda: (load_env(), current_profile_secret_snapshot())[1]
+    memo = current_build_memo()
+    if memo is None:
+        return prefer_profile_value(key, _load_snapshot().values, _scoped_environ_get)
+    return memo.get_env_value(key, secret_scope_memo_key(memo, hermes_home_key), _load_snapshot, prefer_profile_value, _scoped_environ_get)
 
 
 # ---- Config display ----

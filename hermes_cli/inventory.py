@@ -12,6 +12,7 @@ from datetime import UTC
 
 from agent import model_metadata_http
 from agent.allowance.route import SessionUsageRoute
+from hermes_cli.build_memo import build_memo_scope
 
 _pricing_prewarm_lock = Lock()
 _pricing_prewarm_threads: dict[tuple[str, tuple[tuple[str, str], ...]], Thread] = {}
@@ -126,75 +127,76 @@ def build_models_payload(
     cannot stall the response (GUI picker opens). ``fast_custom_probe`` overrides the
     custom-endpoint discovery budget ``for_picker`` otherwise implies (1.5s vs 5s) — ``None`` keeps
     the coupling, ``False`` retains the full 5s budget (#103843)."""
-    from hermes_cli.model_switch import list_authenticated_providers
+    with build_memo_scope():
+        from hermes_cli.model_switch import list_authenticated_providers
 
-    rows = list_authenticated_providers(
-        current_provider=ctx.current_provider, current_base_url=ctx.current_base_url,
-        current_model=ctx.current_model, user_providers=ctx.user_providers,
-        custom_providers=ctx.custom_providers, force_fresh_nous_tier=force_fresh_nous_tier,
-        max_models=max_models, refresh=refresh, probe_custom_providers=probe_custom_providers,
-        probe_current_custom_provider=probe_current_custom_provider, for_picker=for_picker,
-        excluded_providers=ctx.excluded_providers or [],
-        non_blocking_catalogs=non_blocking_catalogs, fast_custom_probe=fast_custom_probe,
-        **({"incomplete_catalogs": incomplete_catalogs} if incomplete_catalogs is not None else {}),
-    )
+        rows = list_authenticated_providers(
+            current_provider=ctx.current_provider, current_base_url=ctx.current_base_url,
+            current_model=ctx.current_model, user_providers=ctx.user_providers,
+            custom_providers=ctx.custom_providers, force_fresh_nous_tier=force_fresh_nous_tier,
+            max_models=max_models, refresh=refresh, probe_custom_providers=probe_custom_providers,
+            probe_current_custom_provider=probe_current_custom_provider, for_picker=for_picker,
+            excluded_providers=ctx.excluded_providers or [],
+            non_blocking_catalogs=non_blocking_catalogs, fast_custom_probe=fast_custom_probe,
+            **({"incomplete_catalogs": incomplete_catalogs} if incomplete_catalogs is not None else {}),
+        )
 
-    rows, local_row = inject_local_runtime_row(rows, ctx)
+        rows, local_row = inject_local_runtime_row(rows, ctx)
 
-    moa_row = _moa_provider_row(ctx.current_provider)
-    if moa_row is not None:
-        rows = [moa_row] + _without_slug(rows, "moa")
+        moa_row = _moa_provider_row(ctx.current_provider)
+        if moa_row is not None:
+            rows = [moa_row] + _without_slug(rows, "moa")
 
-    if explicit_only:
-        rows = _filter_explicit_provider_rows(rows, ctx)
-        # If the current provider lost its credential, list_authenticated_providers() omits it; keep
-        # that one row so the UI shows the saved selection + a re-auth affordance instead of appearing
-        # to jump providers. Exception: a "custom" current on the managed local server is already
-        # represented by the Local row — the skeleton would resurrect the duplicate removed above.
-        _local_owns_current = bool(local_row and local_row.get("is_current")
-                                   and (ctx.current_provider or "").lower() == "custom")
-        if not _local_owns_current:
-            rows = list(rows) + _append_unconfigured_rows(rows, ctx, current_only=True)
+        if explicit_only:
+            rows = _filter_explicit_provider_rows(rows, ctx)
+            # If the current provider lost its credential, list_authenticated_providers() omits it; keep
+            # that one row so the UI shows the saved selection + a re-auth affordance instead of appearing
+            # to jump providers. Exception: a "custom" current on the managed local server is already
+            # represented by the Local row — the skeleton would resurrect the duplicate removed above.
+            _local_owns_current = bool(local_row and local_row.get("is_current")
+                                       and (ctx.current_provider or "").lower() == "custom")
+            if not _local_owns_current:
+                rows = list(rows) + _append_unconfigured_rows(rows, ctx, current_only=True)
 
-    # A local proxy serving a model also in an aggregator's catalog would show under both, and picking
-    # the aggregator row silently breaks the call — aggregators only list models no specific provider has.
-    if strip_aggregator_overlaps:  # Only for display; route selection needs to see every match.
-        _strip_aggregator_overlaps(rows)
+        # A local proxy serving a model also in an aggregator's catalog would show under both, and picking
+        # the aggregator row silently breaks the call — aggregators only list models no specific provider has.
+        if strip_aggregator_overlaps:  # Only for display; route selection needs to see every match.
+            _strip_aggregator_overlaps(rows)
 
-    if include_unconfigured:
-        rows = list(rows) + _without_slug(_append_unconfigured_rows(rows, ctx), "moa")
-    if picker_hints:
-        _apply_picker_hints(rows)
-    if canonical_order:
-        rows = _reorder_canonical(rows)
-    if pricing:
-        _apply_pricing(rows, force_fresh_nous_tier=force_fresh_nous_tier, cached_only=pricing_cache_only,
-                       allow_nous_plan=ctx.allow_nous_plan())
-    # Both metadata decorators consult ``model_overrides``.  Snapshot the
-    # read-only config once for this payload rather than letting each model
-    # lookup reopen config.yaml through models_dev._cfg_get().
-    metadata_config = None
-    if capabilities or featured:
-        try:
-            from hermes_cli.config import load_config_readonly
+        if include_unconfigured:
+            rows = list(rows) + _without_slug(_append_unconfigured_rows(rows, ctx), "moa")
+        if picker_hints:
+            _apply_picker_hints(rows)
+        if canonical_order:
+            rows = _reorder_canonical(rows)
+        if pricing:
+            _apply_pricing(rows, force_fresh_nous_tier=force_fresh_nous_tier, cached_only=pricing_cache_only,
+                           allow_nous_plan=ctx.allow_nous_plan())
+        # Both metadata decorators consult ``model_overrides``.  Snapshot the
+        # read-only config once for this payload rather than letting each model
+        # lookup reopen config.yaml through models_dev._cfg_get().
+        metadata_config = None
+        if capabilities or featured:
+            try:
+                from hermes_cli.config import load_config_readonly
 
-            metadata_config = load_config_readonly()
-        except Exception:
-            metadata_config = None
-    if capabilities:
-        # The picker answers from what is already known locally: an online probe per row (the Codex
-        # account catalog, once per cyber/extended/persistent gate) would put HTTP on its first open.
-        # Offline, an account-gated flag (Daybreak, the 900K label) shows only after a catalog was read.
-        with model_metadata_http.offline(metadata_config):
-            _apply_capabilities(rows, metadata_config=metadata_config)
-    if featured:
-        _apply_featured(rows, metadata_config=metadata_config)
-    _apply_row_aliases(rows)
-    from hermes_cli.models_validate import drop_unofferable_model_ids
+                metadata_config = load_config_readonly()
+            except Exception:
+                metadata_config = None
+        if capabilities:
+            # The picker answers from what is already known locally: an online probe per row (the Codex
+            # account catalog, once per cyber/extended/persistent gate) would put HTTP on its first open.
+            # Offline, an account-gated flag (Daybreak, the 900K label) shows only after a catalog was read.
+            with model_metadata_http.offline(metadata_config):
+                _apply_capabilities(rows, metadata_config=metadata_config)
+        if featured:
+            _apply_featured(rows, metadata_config=metadata_config)
+        _apply_row_aliases(rows)
+        from hermes_cli.models_validate import drop_unofferable_model_ids
 
-    drop_unofferable_model_ids(rows)
+        drop_unofferable_model_ids(rows)
 
-    return {"providers": rows, "model": ctx.current_model, "provider": ctx.current_provider}
+        return {"providers": rows, "model": ctx.current_model, "provider": ctx.current_provider}
 
 
 def _strip_aggregator_overlaps(rows: list[dict]) -> None:
@@ -270,26 +272,27 @@ def build_model_options_payload(
 
     ``picker_usage=True`` is the open picker's separate usage read for ``fetch_mode: on_demand``
     providers only; it builds no catalog."""
-    if picker_usage:
-        from hermes_cli.model_picker_usage import on_demand_usage_payload
-        return on_demand_usage_payload(exclude=ctx.session_route.provider) if ctx.session_route else on_demand_usage_payload()
-    refresh = bool(refresh)
-    payload = build_models_payload(
-        ctx, explicit_only=bool(explicit_only), include_unconfigured=bool(include_unconfigured),
-        picker_hints=True, canonical_order=True, pricing=True, pricing_cache_only=not refresh,
-        capabilities=True, featured=True, for_picker=True, fast_custom_probe=False,
-        refresh=refresh, probe_custom_providers=refresh, probe_current_custom_provider=not refresh,
-        non_blocking_catalogs=not refresh,
-    )
-    _apply_limits(payload["providers"])
-    _apply_usage(payload["providers"], context=ctx)
-    if not refresh:
-        warm_rows = payload["providers"]
-        if not ctx.allow_nous_plan():
-            warm_rows = [row for row in warm_rows if row.get("slug") != "nous"]
-        _prewarm_pricing_async(warm_rows, current_provider=ctx.current_provider,
-                               current_base_url=ctx.current_base_url)
-    return payload
+    with build_memo_scope():
+        if picker_usage:
+            from hermes_cli.model_picker_usage import on_demand_usage_payload
+            return on_demand_usage_payload(exclude=ctx.session_route.provider) if ctx.session_route else on_demand_usage_payload()
+        refresh = bool(refresh)
+        payload = build_models_payload(
+            ctx, explicit_only=bool(explicit_only), include_unconfigured=bool(include_unconfigured),
+            picker_hints=True, canonical_order=True, pricing=True, pricing_cache_only=not refresh,
+            capabilities=True, featured=True, for_picker=True, fast_custom_probe=False,
+            refresh=refresh, probe_custom_providers=refresh, probe_current_custom_provider=not refresh,
+            non_blocking_catalogs=not refresh,
+        )
+        _apply_limits(payload["providers"])
+        _apply_usage(payload["providers"], context=ctx)
+        if not refresh:
+            warm_rows = payload["providers"]
+            if not ctx.allow_nous_plan():
+                warm_rows = [row for row in warm_rows if row.get("slug") != "nous"]
+            _prewarm_pricing_async(warm_rows, current_provider=ctx.current_provider,
+                                   current_base_url=ctx.current_base_url)
+        return payload
 
 
 def _apply_limits(rows: list[dict]) -> None:

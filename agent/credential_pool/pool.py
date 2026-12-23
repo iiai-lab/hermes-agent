@@ -79,6 +79,7 @@ from hermes_cli.auth import (
 )
 from hermes_cli.auth_codex import _record_codex_quota_exhausted
 from hermes_cli.auth_plugin_providers import plugin_refresh_hook
+from hermes_cli.build_memo import invalidate_build_memo_matching
 
 logger = logging.getLogger("agent.credential_pool")
 
@@ -265,6 +266,10 @@ def persist_pool_entries(
     (under the root lock); everything else goes to the active store.
     """
     global_path = borrowed_pool_root(provider)
+    invalidate_build_memo_matching(
+        "pool",
+        lambda key: isinstance(key, tuple) and bool(key) and key[0] == provider,
+    )
     if global_path is not None:
         try:
             return _update_root_pool_rows(

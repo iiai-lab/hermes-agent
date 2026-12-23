@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 from pm import install_hint
+import copy
 import errno
 import json
 import logging
@@ -36,13 +37,11 @@ from hermes_constants import OPENROUTER_BASE_URL, display_hermes_home, hermes_ho
 from agent.credential_persistence import sanitize_borrowed_credential_payload
 from hermes_cli.auth_store_paths import _resolved_key, open_lock_file, same_dir, store_lock_path
 from hermes_cli.auth_store_read import read_store_text
+from hermes_cli.build_memo import current_build_memo, invalidate_build_memo, memo_path_key
 from utils import atomic_json_write, env_float, file_cache_version, is_truthy_value
-from hermes_cli.auth_zai_kimi import (
-    ZAI_ENDPOINTS, detect_zai_endpoint)
-from hermes_cli.auth_declared_providers import (
-    provider_env_base_url, resolve_declared_api_key_provider, resolve_provider_base_url)
-from hermes_cli.auth_model_picker import (
-    _prompt_model_selection, _save_model_choice)
+from hermes_cli.auth_zai_kimi import ZAI_ENDPOINTS, detect_zai_endpoint
+from hermes_cli.auth_declared_providers import provider_env_base_url, resolve_declared_api_key_provider, resolve_provider_base_url
+from hermes_cli.auth_model_picker import _prompt_model_selection, _save_model_choice
 from hermes_cli.auth_device_flow import (
     _can_open_graphical_browser, _default_verify, _is_remote_session,
     _nous_device_auth_timeout_message, _offer_existing_oauth_credentials,
@@ -51,9 +50,8 @@ from hermes_cli.auth_device_flow import (
     _resolve_verify, _ssh_user_at_host)
 default_httpx_verify = _default_verify
 from hermes_cli.auth_oauth_grants import (
-    SINGLE_USE_REFRESH_POOL_PROVIDERS, _oauth_heal_clean_marks, _oauth_heal_notices,
-    consume_oauth_heal_notices, heal_forked_single_use_oauth_grants,
-    strip_cloned_single_use_oauth_grants, uses_single_use_refresh_grants)
+    SINGLE_USE_REFRESH_POOL_PROVIDERS, _oauth_heal_clean_marks, _oauth_heal_notices, consume_oauth_heal_notices,
+    heal_forked_single_use_oauth_grants, strip_cloned_single_use_oauth_grants, uses_single_use_refresh_grants)
 from hermes_cli.auth_nous import (
     NOUS_SESSION_TERMINAL, NOUS_SESSION_UNKNOWN, NOUS_SESSION_VALID, _ALLOWED_NOUS_INFERENCE_HOSTS,
     _agent_key_is_usable, _apply_nous_refreshed_tokens, _assert_nous_inference_jwt_usable,
@@ -93,8 +91,7 @@ from hermes_cli.auth_openrouter import _openrouter_pkce_login, get_openrouter_au
 from hermes_cli.guest_handoff import note_store_write
 from hermes_cli.auth_qwen import (
     _qwen_access_token_is_expiring, _qwen_base_url, _qwen_cli_auth_path, _read_qwen_cli_tokens,
-    _refresh_qwen_cli_tokens, _save_qwen_cli_tokens, get_qwen_auth_status,
-    resolve_qwen_runtime_credentials)
+    _refresh_qwen_cli_tokens, _save_qwen_cli_tokens, get_qwen_auth_status, resolve_qwen_runtime_credentials)
 from hermes_cli.auth_constants import (
     _decode_jwt_claims, jwt_expiring, AUTH_STORE_VERSION, CLI_LOGIN_REFUSAL_CODES, AUTH_LOCK_TIMEOUT_SECONDS, DEFAULT_NOUS_PORTAL_URL,
     DEFAULT_NOUS_INFERENCE_URL, DEFAULT_NOUS_CLIENT_ID, NOUS_BILLING_MANAGE_SCOPE,
@@ -107,8 +104,7 @@ from hermes_cli.auth_constants import (
     STEPFUN_STEP_PLAN_CN_BASE_URL, CODEX_OAUTH_CLIENT_ID, CODEX_OAUTH_TOKEN_URL,
     CODEX_ACCESS_TOKEN_REFRESH_SKEW_SECONDS, XAI_OAUTH_CLIENT_ID, XAI_OAUTH_SCOPE,
     XAI_ACCESS_TOKEN_REFRESH_SKEW_SECONDS, QWEN_ACCESS_TOKEN_REFRESH_SKEW_SECONDS,
-    LMSTUDIO_NOAUTH_PLACEHOLDER,
-    ACTUAL_LOCAL_NOAUTH_PLACEHOLDER, CODEX_RATE_LIMITED_CODE, MODEL_RATE_LIMITED_CODE, AuthError, _nous_err, httpx)
+    LMSTUDIO_NOAUTH_PLACEHOLDER, ACTUAL_LOCAL_NOAUTH_PLACEHOLDER, CODEX_RATE_LIMITED_CODE, MODEL_RATE_LIMITED_CODE, AuthError, _nous_err, httpx)
 
 logger = logging.getLogger(__name__)
 
@@ -715,50 +711,52 @@ def _empty_auth_store() -> dict[str, Any]:
 
 
 def _load_auth_store(auth_file: Optional[Path] = None) -> dict[str, Any]:
-    auth_file = auth_file or _auth_file_path()
-    if not auth_file.exists():
-        return _empty_auth_store()
-    try:
-        raw = json.loads(read_store_text(auth_file))  # rides out a Windows reader colliding with a save
-    except OSError:
-        # Still unreadable (EMFILE, EACCES, EIO, stalled mount): contents are not bad, and this module
-        # read-modify-writes everywhere, so an empty store here would erase every credential. Fail loudly.
-        logger.warning(
-            "auth: could not read %s, leaving the store on disk untouched "
-            "rather than degrading to an empty one",
-            auth_file, exc_info=True)
-        raise
-    except Exception as exc:
-        # Genuine corruption: unparseable JSON or non-UTF-8 bytes. Preserve a copy, but never
-        # advertise a backup that was not written.
-        corrupt_path = auth_file.with_suffix(".json.corrupt")
+    target = auth_file or _auth_file_path()
+    memo = current_build_memo()
+    if memo is not None:
+        key = memo_path_key(target, _resolved_key, hermes_home_key)
+        hit, cached, gen = memo.get("auth_store", key)
+        if hit:
+            return copy.deepcopy(cached)
+    store = _empty_auth_store()
+    if target.exists():
         try:
-            shutil.copy2(auth_file, corrupt_path)
-            preserved = True
-        except Exception:
-            preserved = False
-            logger.debug("auth: could not preserve a copy of the corrupt store at %s", corrupt_path,
-                         exc_info=True)
-        logger.warning(
-            "auth: failed to parse %s (%s), starting with empty store. %s %s",
-            auth_file, exc,
-            "Corrupt file preserved at" if preserved else "A copy could NOT be preserved at",
-            corrupt_path)
-        return _empty_auth_store()
-
-    if isinstance(raw, dict) and (
-        isinstance(raw.get("providers"), dict) or isinstance(raw.get("credential_pool"), dict)):
-        raw.setdefault("providers", {})
-        if isinstance(raw.get("providers"), dict):
-            _migrate_stale_nous_portal_url(raw["providers"])
-        return raw
-
-    if isinstance(raw, dict) and isinstance(raw.get("systems"), dict):  # legacy "systems" format
-        systems = raw["systems"]
-        providers = {"nous": systems["nous_portal"]} if "nous_portal" in systems else {}
-        return {**_empty_auth_store(), "providers": providers,
-                "active_provider": "nous" if providers else None}
-    return _empty_auth_store()
+            raw = json.loads(read_store_text(target))  # rides out a Windows reader colliding with a save
+        except OSError:
+            # Still unreadable (EMFILE, EACCES, EIO, stalled mount): contents are not bad, and this module
+            # read-modify-writes everywhere, so an empty store here would erase every credential. Fail loudly.
+            logger.warning(
+                "auth: could not read %s, leaving the store on disk untouched rather than degrading to an empty one",
+                target, exc_info=True)
+            raise
+        except Exception as exc:
+            # Genuine corruption: unparseable JSON or non-UTF-8 bytes. Preserve a copy, but never
+            # advertise a backup that was not written.
+            corrupt_path = target.with_suffix(".json.corrupt")
+            try:
+                shutil.copy2(target, corrupt_path)
+                preserved = True
+            except Exception:
+                preserved = False
+                logger.debug("auth: could not preserve a copy of the corrupt store at %s", corrupt_path, exc_info=True)
+            logger.warning(
+                "auth: failed to parse %s (%s), starting with empty store. %s %s",
+                target, exc,
+                "Corrupt file preserved at" if preserved else "A copy could NOT be preserved at",
+                corrupt_path)
+        else:
+            if isinstance(raw, dict) and (isinstance(raw.get("providers"), dict) or isinstance(raw.get("credential_pool"), dict)):
+                raw.setdefault("providers", {})
+                if isinstance(raw.get("providers"), dict):
+                    _migrate_stale_nous_portal_url(raw["providers"])
+                store = raw
+            elif isinstance(raw, dict) and isinstance(raw.get("systems"), dict):  # legacy "systems" format
+                systems = raw["systems"]
+                providers = {"nous": systems["nous_portal"]} if "nous_portal" in systems else {}
+                store = {**_empty_auth_store(), "providers": providers, "active_provider": "nous" if providers else None}
+    if memo is not None and memo.put_if_unchanged("auth_store", key, gen, store):
+        return copy.deepcopy(store)
+    return store
 
 
 def _save_private_json(target: Path, data: Any, *, fsync_dir: bool = False, **dump_kwargs: Any) -> None:
@@ -777,6 +775,7 @@ def _save_auth_store(auth_store: dict[str, Any], target_path: Optional[Path] = N
     auth_store["version"] = AUTH_STORE_VERSION
     auth_store["updated_at"] = datetime.now(UTC).isoformat()
     _save_private_json(auth_file, auth_store, fsync_dir=True)
+    invalidate_build_memo("auth_store", "pool")
     if target_path is not None:
         # A write-through to the global root must not be masked by the mtime memo: on coarse-mtime
         # filesystems a read-after-write in the same tick would keep serving the pre-write store.
