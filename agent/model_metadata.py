@@ -18,6 +18,25 @@ from urllib.parse import urlparse
 import hermes_yaml as yaml
 
 from agent import model_metadata_http
+# The next three imports re-export rules that live in stdlib-light leaves (the model picker imports them
+# without this module's graph); existing callers keep importing the names from here.
+from agent.codex_context_variants import (
+    CODEX_CONTEXT_VARIANT_SUFFIX,
+    _CODEX_900K_ELIGIBLE_BASES,
+    _bare_codex_slug,
+    _verified_codex_ctx_for_slug,
+    codex_extended_window,
+    has_codex_context_variant,
+    is_codex_900k_base,
+    is_codex_context_variant,
+    strip_codex_context_variant_suffix,
+)
+from agent.model_family_rules import (
+    _ANTHROPIC_FAST_MODE_MODELS,
+    is_anthropic_fast_mode_model,
+    is_grok_46_family,
+)
+from agent.provider_url_inference import _URL_TO_PROVIDER, _infer_provider_from_url
 from agent.model_metadata_cache import (
     _write_context_cache, locked_context_cache, parse_context_limit_from_error, validate_cached_context_length,
 )
@@ -404,27 +423,6 @@ def openai_model_rejects_reasoning(model: str) -> bool:
     return bool(_OPENAI_NON_REASONING_RE.match(name))
 
 
-def is_grok_46_family(model: str) -> bool:
-    """Whether *model* is a Grok 4.6 family identifier."""
-    name = (model or "").strip().lower().replace("_", "-").rsplit("/", 1)[-1]
-    return name == "grok-4.6" or name.startswith("grok-4.6-")
-
-
-# Claude models that accept ``speed: "fast"`` (https://platform.claude.com/docs/en/build-with-claude/fast-mode).
-# Exact ids, not a family prefix: Opus 4.7 answers the parameter with an error, Opus 4.6 silently
-# runs and bills at standard speed, and a future Opus is unsupported until the docs list it.
-_ANTHROPIC_FAST_MODE_MODELS = frozenset({"claude-opus-4-8", "claude-opus-5", "claude-opus-5-5", "claude-fable-5-2", "claude-mythos-5-2"})
-
-
-def is_anthropic_fast_mode_model(model: Optional[str]) -> bool:
-    """Whether *model* accepts Anthropic fast mode. Accepts vendor-prefixed, dotted, variant and
-    dated spellings (``anthropic/claude-opus-5.5``, ``claude-opus-4-8-20260601``). Dedicated
-    ``...-fast`` ids select fast inference through the model field and are not in the list."""
-    name = str(model or "").strip().lower().split(":", 1)[0].rsplit("/", 1)[-1]
-    name = re.sub(r"(\d)\.(\d)", r"\1-\2", name)
-    return re.sub(r"-\d{8}$", "", name) in _ANTHROPIC_FAST_MODE_MODELS
-
-
 _CONTEXT_LENGTH_KEYS = ("context_length", "context_window", "context_size", "max_context_length", "max_position_embeddings",
     "max_model_len", "max_input_tokens", "max_sequence_length", "max_seq_len", "n_ctx_train", "n_ctx", "ctx_size")
 # Hosts whose plain /models omits every window but publishes it on request (NanoGPT: ?detailed=true).
@@ -446,48 +444,6 @@ def _auth_headers(api_key: object = "", base_url: str = "") -> dict[str, str]:
 def _is_custom_endpoint(base_url: str) -> bool:
     normalized = _normalize_base_url(base_url)
     return bool(normalized) and not base_url_host_matches(normalized, "openrouter.ai")
-
-
-# Hostname -> provider: a key matches that host or a subdomain; regional <region>-aiplatform Vertex follows.
-# Profiles claim more hosts via ``hostnames``/``metadata_hostnames`` (``providers.profile_for_host``), per home.
-_URL_TO_PROVIDER: dict[str, str] = {
-    "api.openai.com": "openai", "chatgpt.com": "openai", "api.anthropic.com": "anthropic",
-    "api.z.ai": "zai", "open.bigmodel.cn": "zai",
-    "api.moonshot.ai": "kimi-coding", "api.moonshot.cn": "kimi-coding-cn", "api.kimi.com": "kimi-coding",
-    "api.stepfun.ai": "stepfun", "api.stepfun.com": "stepfun", "api.arcee.ai": "arcee",
-    "api.minimax.io": "minimax", "api.minimaxi.com": "minimax", "api.minimax.chat": "minimax",
-    "dashscope.aliyuncs.com": "alibaba", "dashscope-intl.aliyuncs.com": "alibaba", "portal.qwen.ai": "qwen-oauth",
-    "openrouter.ai": "openrouter", "generativelanguage.googleapis.com": "gemini",
-    "inference-api.nousresearch.com": "nous", "api.deepseek.com": "deepseek",
-    "api.fireworks.ai": "fireworks", "opencode.ai": "opencode-go", "api.x.ai": "xai", "cli-chat-proxy.grok.com": "xai",
-    "integrate.api.nvidia.com": "nvidia", "api.xiaomimimo.com": "xiaomi", "xiaomimimo.com": "xiaomi",
-    "api.gmi-serving.com": "gmi", "api.novita.ai": "novita",
-    "tokenhub.tencentmaas.com": "tencent-tokenhub", "api.lkeap.cloud.tencent.com": "tencent-tokenplan",
-    "ollama.com": "ollama-cloud",
-}
-
-# Auto-extend with provider-profile hostnames not already mapped.
-try:
-    for _pp in _list_providers():
-        _host = _pp.get_hostname()
-        if _host and _host not in _URL_TO_PROVIDER:
-            _URL_TO_PROVIDER[_host] = _pp.name
-except Exception:
-    pass
-
-
-def _infer_provider_from_url(base_url: str, *, metadata: bool = True) -> Optional[str]:
-    """Provider name for a base URL; opt out of catalog-only claims for inference routing."""
-    host = base_url_hostname(base_url)
-    if not host:
-        return None
-    from providers import profile_for_host
-    if (profile := profile_for_host(base_url, metadata=metadata)) is not None:  # profile claims beat table rows
-        return profile.name
-    for domain, provider in _URL_TO_PROVIDER.items():
-        if base_url_host_matches(host, domain):
-            return provider
-    return "vertex" if host.endswith("-aiplatform.googleapis.com") else None
 
 
 def _strip_openrouter_routing_variant(
@@ -1613,83 +1569,6 @@ _CODEX_OAUTH_CONTEXT_FALLBACK: dict[str, int] = {
     "gpt-5.6-sol": 272_000, "gpt-5.6-terra": 272_000, "gpt-5.6-luna": 272_000, "gpt-daybreak-blue-latest": 272_000,
     "gpt-5.5": 272_000, "gpt-5.4": 272_000, "gpt-5.2": 272_000, "gpt-5": 272_000,
 }
-# Codex OAuth's ``-900k`` picker variants opt a session into the account catalog's larger window. The
-# account catalog decides: a slug whose row publishes ``max_context_window`` > ``context_window`` gets one,
-# budget min(900K verified cap, catalog max) (#157241). The allowlist below is only the OFFLINE fallback
-# (no catalog, or a row without both windows) so saved ``-900k`` picks still resolve; there only a stale-band
-# advertisement (>= 272K, below the cap) is bumped. Live: 6-astra 920,043 OK / 1,000,043 rejected; 6.1-terra,
-# 6.2-sol/astra 860,021 OK / ~1M rejected, catalog max 872K (2026-12-04); gpt-5.5 and 5.4-mini reject >272K.
-CODEX_EXTENDED_CONTEXT_CAP = 900_000
-_CODEX_OAUTH_STALE_ADVERTISED_FLOOR = 272_000  # lowest advertisement the offline bump may override
-CODEX_CONTEXT_VARIANT_SUFFIX = "-900k"  # picker-only opt-in suffix; never sent on the wire
-# Offline allowlist: exact routable slugs, no family prefixing (it would synthesize dead ``-pro`` variants);
-# dated snapshots of the 5.6 / gpt-6 tier bases also qualify. gpt-daybreak-blue-latest is a verified Sol alias.
-_CODEX_900K_SNAPSHOT_BASES = ("gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-6-sol", "gpt-6-luna")
-_CODEX_900K_ELIGIBLE_BASES = frozenset({*_CODEX_900K_SNAPSHOT_BASES, "gpt-5.4", "gpt-daybreak-blue-latest", "gpt-6-astra",
-                                        "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"})
-_CODEX_900K_SNAPSHOT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-
-
-def _bare_codex_slug(model: Optional[str]) -> str:
-    """Lowercased slug without ``vendor/`` (display/auxiliary callers pass ``openai/gpt-5.6-sol-900k``)."""
-    return (model or "").strip().lower().rsplit("/", 1)[-1]
-
-
-def _allowlisted_900k_base(slug: str) -> bool:
-    return slug in _CODEX_900K_ELIGIBLE_BASES or any(
-        slug.startswith(base + "-") and _CODEX_900K_SNAPSHOT_RE.match(slug[len(base) + 1:]) for base in _CODEX_900K_SNAPSHOT_BASES)
-
-
-def codex_extended_window(slug: Optional[str], ctx: Any = None, max_ctx: Any = None) -> Optional[int]:
-    """THE ``-900k`` rule (picker synthesis and context budget both use it): the extended window for
-    ``slug`` given its catalog ``context_window``/``max_context_window``, or None when it has none.
-    Both windows published: min(cap, max) when that exceeds ``ctx``, else None — the catalog is
-    authoritative. Otherwise (offline, or a row missing/malforming either) only the allowlist qualifies."""
-    if type(ctx) is int and type(max_ctx) is int and ctx > 0 and max_ctx > 0:
-        window = min(CODEX_EXTENDED_CONTEXT_CAP, max_ctx)
-        return window if window > ctx else None
-    if not _allowlisted_900k_base(_bare_codex_slug(slug)):
-        return None
-    stale = type(ctx) is not int or _CODEX_OAUTH_STALE_ADVERTISED_FLOOR <= ctx < CODEX_EXTENDED_CONTEXT_CAP
-    return CODEX_EXTENDED_CONTEXT_CAP if stale else None
-
-
-def is_codex_900k_base(model: Optional[str]) -> bool:
-    """Whether ``model`` is on the offline allowlist (the token-free answer: /model validation without a catalog,
-    offline picker hints). Offering and budgets read the session's own catalog via :func:`codex_extended_window`."""
-    slug = _bare_codex_slug(model)
-    return bool(slug) and not slug.endswith(CODEX_CONTEXT_VARIANT_SUFFIX) and _allowlisted_900k_base(slug)
-
-
-def _codex_variant_base(model: Optional[str]) -> Optional[str]:
-    """Lowercased allowlisted base of a ``-900k`` variant, else None (``gpt-5.5-900k`` is an invalid alias)."""
-    slug = _bare_codex_slug(model)
-    base = slug[: -len(CODEX_CONTEXT_VARIANT_SUFFIX)] if slug.endswith(CODEX_CONTEXT_VARIANT_SUFFIX) else None
-    return base if base is not None and is_codex_900k_base(base) else None
-
-
-def is_codex_context_variant(model: Optional[str]) -> bool:
-    """Suffix AND allowlisted base — ``gpt-5.5-900k`` is an invalid alias, not a variant."""
-    return _codex_variant_base(model) is not None
-
-
-def strip_codex_context_variant_suffix(model: Optional[str]) -> str:
-    """The base model a ``-900k`` id means (vendor prefix kept) for everything but the context budget: the wire
-    request, vision, pricing and Fast gates. Syntactic, never a catalog read: the suffix is Hermes' own alias
-    namespace and Codex publishes no slug ending in it. Only the larger window needs catalog/allowlist evidence."""
-    raw = (model or "").strip()
-    return raw[: -len(CODEX_CONTEXT_VARIANT_SUFFIX)] if raw.lower().endswith(CODEX_CONTEXT_VARIANT_SUFFIX) else raw
-
-
-has_codex_context_variant = is_codex_900k_base  # picker-side alias
-
-
-def _verified_codex_ctx_for_slug(model_bare: str) -> Optional[int]:
-    """Offline (allowlist) cap for a VALID ``-900k`` variant only; base slugs and ineligible aliases -> None."""
-    base = _codex_variant_base(model_bare)
-    return CODEX_EXTENDED_CONTEXT_CAP if base is not None and _allowlisted_900k_base(base) else None
-
-
 _codex_oauth_context_cache: dict[str, tuple[dict[str, int], float]] = {}
 # ``{slug: max_context_window}`` from the same fetch and token fingerprint; read by the ``-900k`` rule (#105443).
 _codex_oauth_max_context_cache: dict[str, dict[str, int]] = {}
@@ -1856,6 +1735,12 @@ def _resolve_codex_oauth_context_length_with_source(model: str, access_token: st
     catalog_max = None
     if access_token:
         live, fresh_probe = _fetch_codex_oauth_context_lengths_with_source(access_token, base_url=base_url)
+        if not live and model_metadata_http.is_offline():
+            # Offline skips the fetch, which would also have answered an in-process hit: serve the same fresh
+            # entry from memory so a catalog already read keeps labelling ``-900k`` rows (no HTTP, no credential).
+            cached = _codex_oauth_context_cache.get(_codex_oauth_token_fingerprint(access_token, base_url))
+            if cached is not None and time.time() - cached[1] < _CODEX_OAUTH_CONTEXT_CACHE_TTL:
+                live = cached[0]
         # Read after the fetch; a failed refresh past the TTL keeps the cap already observed.
         catalog_max = _cached_codex_catalog_max(access_token, base_url, lookup_bare)
         slug = _codex_catalog_key(live, lookup_bare)

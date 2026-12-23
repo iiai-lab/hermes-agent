@@ -48,6 +48,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from hermes_cli.build_memo import current_build_memo, invalidate_build_memo
 from hermes_cli.plugins import get_bundled_plugins_dir
 from providers.base import ProviderProfile
 from providers.model import ApiEndpoint, ExternalProcess, ModelProvider
@@ -173,6 +174,7 @@ def register_provider(profile: ProviderProfile) -> None:
     if _safe_worker() and not _BUNDLED_IMPORT.get():
         return
     _REGISTRY_GENERATION += 1
+    invalidate_build_memo("home_layer", "providers")
     layer = _REGISTRATION_TARGET.get()
     if layer is not None:
         layer.registry[profile.name] = profile
@@ -388,12 +390,18 @@ def profile_for_host(url: str, *, metadata: bool = False) -> ProviderProfile | N
     return found
 
 
-def list_providers() -> list[ProviderProfile]:
-    """Return all registered provider profiles (one per canonical name); the bound home's
-    ``$HERMES_HOME`` plugins shadow process-wide profiles of the same name."""
+def _home_memo_key() -> tuple[str, int, bool]:
+    try:
+        from hermes_constants import get_hermes_home, hermes_home_key
+
+        home_key = hermes_home_key(Path(get_hermes_home()))
+    except (OSError, RuntimeError, ImportError, ValueError):
+        home_key = ""
+    return (home_key, _REGISTRY_GENERATION, _safe_worker())
+
+
+def _list_providers_uncached() -> list[ProviderProfile]:
     global _PROVIDER_LIST_CACHE
-    if not _discovered:
-        _discover_providers()
     layer = _home_layer()
     if _PROVIDER_LIST_CACHE is None:
         # Deduplicate: _REGISTRY has canonical names; _ALIASES points to same objects
@@ -407,6 +415,19 @@ def list_providers() -> list[ProviderProfile]:
     result = [p for p in _PROVIDER_LIST_CACHE if p.name not in layer.registry]
     result.extend({id(p): p for p in layer.registry.values()}.values())
     return result
+
+
+def list_providers() -> list[ProviderProfile]:
+    """Return all registered provider profiles (one per canonical name); the bound home's
+    ``$HERMES_HOME`` plugins shadow process-wide profiles of the same name."""
+    if not _discovered:
+        _discover_providers()
+    if _discovery_active():
+        return _list_providers_uncached()
+    memo = current_build_memo()
+    if memo is None:
+        return _list_providers_uncached()
+    return memo.get_or_compute("providers", _home_memo_key(), _list_providers_uncached, copy_fn=list)
 
 
 def unlisted_provider_names() -> set[str]:
@@ -444,11 +465,24 @@ def bound_profile_resolver():
     return resolve
 
 
-def _home_layer(*, force_stamp_check: bool = False) -> _HomeLayer:
-    """The layer for the home bound right now, importing plugin dirs it has not seen yet."""
+def _home_layer_uncached(*, force_stamp_check: bool = False) -> _HomeLayer:
     layer, home, key = _bound_home_layer()
     _refresh_home_layer(layer, home, key, force=force_stamp_check)
     return layer
+
+
+def _home_layer(*, force_stamp_check: bool = False) -> _HomeLayer:
+    """The layer for the home bound right now, importing plugin dirs it has not seen yet."""
+    if force_stamp_check:
+        invalidate_build_memo("home_layer", "providers")
+        return _home_layer_uncached(force_stamp_check=True)
+    if _discovery_active():
+        return _home_layer_uncached()
+    memo = current_build_memo()
+    if memo is None:
+        return _home_layer_uncached()
+    # Inside build_memo_scope, the 1s _PLUGIN_DIR_STAMP_TTL_SECONDS directory-stamp recheck is pinned to once per build.
+    return memo.get_or_compute("home_layer", _home_memo_key(), _home_layer_uncached)
 
 
 def refresh_bound_home() -> None:
@@ -458,6 +492,7 @@ def refresh_bound_home() -> None:
     layer, home, key = _bound_home_layer()
     _refresh_home_layer(layer, home, key, force=True, rescan=True)
     layer.misses.clear()
+    invalidate_build_memo("home_layer", "providers")
 
 
 def _bound_home_layer() -> tuple[_HomeLayer, Path | None, str]:

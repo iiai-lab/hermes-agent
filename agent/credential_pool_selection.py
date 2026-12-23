@@ -410,6 +410,12 @@ class CredentialPoolSelectionMixin:
         A borrowed pool never decides the root's order; its write keeps the root's priorities.
         """
         from agent.credential_pool import _normalize_pool_priorities
+        from hermes_cli.build_memo import invalidate_build_memo_matching
+
+        invalidate_build_memo_matching(
+            "pool",
+            lambda key: isinstance(key, tuple) and bool(key) and key[0] == self.provider,
+        )
         # The pool class supplies the three names ty cannot see from this mixin.
         with self._lock, self._store_synced(counters=not reordered):  # ty: ignore[missing-attribute]
             _normalize_pool_priorities(self.provider, self._entries)  # ty: ignore[missing-attribute]

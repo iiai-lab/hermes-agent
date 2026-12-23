@@ -465,3 +465,26 @@ def test_catalog_falls_back_to_the_ungated_sentinel_when_newest_client_is_reject
     entries, status = fetch_codex_catalog_entries(rejecting)
     assert [e["slug"] for e in entries] == ["gpt-5.5"] and status == 200
     assert fetch_codex_catalog_entries(lambda url: _Resp(200, [])) == ([], 200)
+
+
+def test_codex_catalog_builds_variants_without_importing_model_metadata(monkeypatch):
+    """The picker's static catalog (``hermes_cli.models``) is built from this module at import time, so
+    the ``-900k`` variant rules must not drag ``agent.model_metadata`` (seconds of import) in with them."""
+    import importlib
+    import sys
+
+    for name in ("agent.model_metadata", "hermes_cli.codex_models"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    fresh = importlib.import_module("hermes_cli.codex_models")
+    assert fresh._finalize_codex_models(["gpt-6-sol", "gpt-5.5"]) == ["gpt-6-sol", "gpt-6-sol-900k", "gpt-5.5"]
+    assert "agent.model_metadata" not in sys.modules
+
+
+def test_model_metadata_reexports_the_variant_rules_unchanged():
+    """Existing callers keep importing the rules from ``agent.model_metadata``; it is the same code."""
+    from agent import codex_context_variants as leaf
+    from agent import model_metadata as mm
+
+    for name in ("CODEX_CONTEXT_VARIANT_SUFFIX", "codex_extended_window", "is_codex_context_variant",
+                 "is_codex_900k_base", "strip_codex_context_variant_suffix", "_bare_codex_slug"):
+        assert getattr(mm, name) is getattr(leaf, name), name

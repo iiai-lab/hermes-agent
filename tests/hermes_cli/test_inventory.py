@@ -844,3 +844,84 @@ def test_apply_limits_skips_window_plan_rows():
         inventory._apply_limits(rows)
     assert "limit" not in rows[0]
     assert rows[1]["limit"]["scope"] == "account"
+
+
+def test_capabilities_never_fetch_the_codex_account_catalog_for_the_picker(monkeypatch):
+    """The model picker's first open answers from local knowledge only: an account-gated gate (Daybreak,
+    the 900K label) must not put a Codex catalog HTTP read on the critical path of ``build_models_payload``."""
+    import base64
+    import json
+
+    from agent import codex_service_tiers as tiers
+    from agent import model_metadata as mm
+    from hermes_cli import auth_codex
+
+    claims = {"https://api.openai.com/auth": {"chatgpt_account_id": "acct"}}
+    jwt = "t." + base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=") + ".t"
+    fetched: list[str] = []
+
+    def get(url, **kwargs):
+        fetched.append(url)
+        raise AssertionError("picker capabilities must not reach the network")
+
+    monkeypatch.setattr(mm, "_codex_oauth_context_cache", {})
+    monkeypatch.setattr(tiers, "_catalogs", {})
+    monkeypatch.setattr(mm.model_metadata_http, "get", get)
+    monkeypatch.setattr(auth_codex, "resolve_codex_runtime_credentials", lambda **kw: {"api_key": jwt})
+    rows = [{"slug": "openai-codex", "name": "Codex", "models": ["gpt-6-sol", "gpt-6-sol-900k"],
+             "total_models": 2, "is_current": True, "is_user_defined": False, "source": "built-in"}]
+    with _list_auth_returning(rows):
+        payload = build_models_payload(_empty_ctx(provider="openai-codex", model="gpt-6-sol", base_url=""),
+                                       capabilities=True)
+    caps = next(r for r in payload["providers"] if r["slug"] == "openai-codex")["capabilities"]
+    assert fetched == []
+    assert set(caps) == {"gpt-6-sol", "gpt-6-sol-900k"}
+    assert not any(c.get("daybreak") or c.get("context_window") for c in caps.values())
+
+
+def test_picker_payload_with_capabilities_never_imports_model_metadata(tmp_path):
+    """The picker's first open must not pay for ``agent.model_metadata`` (~4s of imports): the fast-mode,
+    Ultrafast and Codex-variant gates and the user-provider overlap strip read only the leaf rule modules.
+    A fresh interpreter, because the suite's own imports already populate ``sys.modules``."""
+    import os
+    import subprocess
+    import sys
+    import textwrap
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[2]
+    script = textwrap.dedent("""
+        import sys
+        from unittest.mock import patch
+
+        from hermes_cli.inventory import ConfigContext, build_models_payload
+
+        def row(slug, models, **extra):
+            return {"slug": slug, "name": slug, "models": models, "total_models": len(models),
+                    "is_current": False, "is_user_defined": False, "source": "built-in", **extra}
+
+        rows = [
+            row("openai-codex", ["gpt-6-sol", "gpt-6-sol-900k"], is_current=True),
+            row("anthropic", ["claude-opus-5-5"]),
+            row("xai", ["grok-4.6"]),
+            row("openai", ["gpt-6.2-sol"]),
+            row("openrouter", ["acme/model-x"]),
+            row("custom:local", ["acme/model-x"], is_user_defined=True, source="user-config",
+                api_url="http://127.0.0.1:9/v1"),
+        ]
+        ctx = ConfigContext(current_provider="openai-codex", current_model="gpt-6-sol", current_base_url="",
+                            user_providers={}, custom_providers=[])
+        with patch("hermes_cli.model_switch.list_authenticated_providers", return_value=rows):
+            payload = build_models_payload(ctx, capabilities=True, strip_aggregator_overlaps=True)
+        assert {r["slug"] for r in payload["providers"]} >= {"openai-codex", "anthropic", "xai", "openai"}
+        assert any("capabilities" in r for r in payload["providers"])
+        print("LOADED" if "agent.model_metadata" in sys.modules else "CLEAN")
+    """)
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {**os.environ, "PYTHONPATH": str(repo), "HERMES_HOME": str(home / ".hermes"),
+           "HOME": str(home), "USERPROFILE": str(home)}
+    done = subprocess.run([sys.executable, "-c", script], cwd=str(tmp_path), env=env,
+                          capture_output=True, text=True, timeout=180, check=False)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip().splitlines()[-1] == "CLEAN"
