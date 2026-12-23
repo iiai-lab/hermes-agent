@@ -24,6 +24,9 @@ CATALOG = {
         {"slug": "gpt-6-sol", "context_window": 272000,
          "available_access_programs": {"cyber": ["standard"]}},
     ],
+    "C": [  # publishes a larger window for the ``-900k`` opt-in
+        {"slug": "gpt-6-sol", "context_window": 272000, "max_context_window": 872000},
+    ],
 }
 
 
@@ -220,3 +223,39 @@ def test_a_refreshed_catalog_publishes_programs_with_its_timestamp(catalog):
     # Every field rides the same record: no companion map can lag the published timestamp.
     assert record.reasoning_levels == {} and set(record.persistent_messages) == {"gpt-6-sol"}
     assert "access_programs" not in (wire(agent()).get("extra_body") or {})
+
+
+def test_offline_picker_probe_never_reads_the_account_or_the_catalog(catalog, monkeypatch):
+    """Offline, before any catalog was read in this process, every account-gated picker gate answers
+    "unknown" from nothing: no credential read, no HTTP, so ``agent.model_metadata`` is never needed."""
+    from hermes_cli import auth_codex
+
+    def forbidden(**kw):
+        raise AssertionError("an offline probe must not read the Codex login")
+
+    monkeypatch.setattr(auth_codex, "resolve_codex_runtime_credentials", forbidden)
+    codex = {"provider": "openai-codex", "base_url": BASE}
+    with mm.model_metadata_http.offline():
+        assert tiers.daybreak_offered("gpt-6-sol", **codex) is False
+        assert tiers.extended_context_window("gpt-6-sol-900k", **codex) is None
+        assert tiers.persistent_offered("gpt-6.3-astra", **codex) is True  # unknown never refuses
+    assert catalog == []
+
+
+def test_offline_picker_probe_answers_from_a_catalog_already_read(catalog):
+    """The offline shortcut is only for "nothing read yet": a read catalog still answers, from memory."""
+    codex = {"provider": "openai-codex", "base_url": BASE, "access_token": token("A")}
+    assert tiers.daybreak_offered("gpt-6-sol", **codex)  # online read fills the cache
+    with mm.model_metadata_http.offline():
+        assert tiers.daybreak_offered("gpt-6-sol", **codex)
+        assert not tiers.daybreak_offered("gpt-6.1-sol", **codex)
+    assert catalog == ["A"]
+
+
+def test_offline_picker_labels_the_extended_window_from_a_catalog_already_read(catalog):
+    """Offline serves the catalog the process already read (no HTTP, no login read), so the 900K label survives it."""
+    codex = {"provider": "openai-codex", "base_url": BASE, "access_token": token("C")}
+    assert tiers.daybreak_offered("gpt-6-sol", **codex) is False  # online read fills the caches
+    with mm.model_metadata_http.offline():
+        assert tiers.extended_context_window("gpt-6-sol-900k", **codex) == 872000
+    assert catalog == ["C"]

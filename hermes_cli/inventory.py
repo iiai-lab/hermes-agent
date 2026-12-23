@@ -10,6 +10,7 @@ from threading import Lock, Thread, current_thread
 from typing import Any, Optional
 from datetime import UTC
 
+from agent import model_metadata_http
 from agent.allowance.route import SessionUsageRoute
 
 _pricing_prewarm_lock = Lock()
@@ -181,7 +182,11 @@ def build_models_payload(
         except Exception:
             metadata_config = None
     if capabilities:
-        _apply_capabilities(rows, metadata_config=metadata_config)
+        # The picker answers from what is already known locally: an online probe per row (the Codex
+        # account catalog, once per cyber/extended/persistent gate) would put HTTP on its first open.
+        # Offline, an account-gated flag (Daybreak, the 900K label) shows only after a catalog was read.
+        with model_metadata_http.offline(metadata_config):
+            _apply_capabilities(rows, metadata_config=metadata_config)
     if featured:
         _apply_featured(rows, metadata_config=metadata_config)
     _apply_row_aliases(rows)
@@ -218,7 +223,7 @@ def _strip_aggregator_overlaps(rows: list[dict]) -> None:
         )
         if slug_suffix and slug_suffix in builtin_aggregators:
             return True
-        from agent.model_metadata import _infer_provider_from_url
+        from agent.provider_url_inference import _infer_provider_from_url
 
         inferred = _infer_provider_from_url(str(row.get("api_url") or ""))
         return inferred is not None and inferred in builtin_aggregators

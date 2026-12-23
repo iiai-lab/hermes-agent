@@ -10,6 +10,13 @@ import logging
 import time
 from typing import Any, NamedTuple
 
+from agent import model_metadata_http
+from agent.codex_context_variants import (
+    CODEX_CONTEXT_VARIANT_SUFFIX,
+    _bare_codex_slug,
+    strip_codex_context_variant_suffix,
+)
+
 logger = logging.getLogger(__name__)
 # Token fingerprints include the origin; token refresh/account changes cannot reuse
 # an old entitlement. No raw credentials or identities are retained in this cache.
@@ -137,21 +144,18 @@ def _fresh_catalog(access_token: str, base_url: str) -> _CatalogRecord | None:
 
 
 def _tiers_for_model(access_token: str, base_url: str, model: str) -> frozenset[str] | None:
-    from agent import model_metadata as metadata
     cached = _fresh_catalog(access_token, base_url)
-    return None if cached is None else cached.tiers.get(metadata.strip_codex_context_variant_suffix(model))
+    return None if cached is None else cached.tiers.get(strip_codex_context_variant_suffix(model))
 
 
 def _cyber_programs_for_model(access_token: str, base_url: str, model: str) -> frozenset[str] | None:
-    from agent import model_metadata as metadata
     cached = _fresh_catalog(access_token, base_url)
-    return None if cached is None else cached.programs.get(metadata.strip_codex_context_variant_suffix(model))
+    return None if cached is None else cached.programs.get(strip_codex_context_variant_suffix(model))
 
 
 def _reasoning_levels_for_model(access_token: str, base_url: str, model: str) -> frozenset[str] | None:
-    from agent import model_metadata as metadata
     cached = _fresh_catalog(access_token, base_url)
-    return None if cached is None else cached.reasoning_levels.get(metadata.strip_codex_context_variant_suffix(model))
+    return None if cached is None else cached.reasoning_levels.get(strip_codex_context_variant_suffix(model))
 
 
 def persistent_messages_for_model(
@@ -159,16 +163,23 @@ def persistent_messages_for_model(
 ) -> tuple[str | None, dict[str, Any] | None] | None:
     """``(persistent_instructions, persistent_turn_budget)`` from this credential's fresh Codex catalog,
     or None when the catalog is unread/stale or does not list the model."""
-    from agent import model_metadata as metadata
     cached = _fresh_catalog(access_token, base_url)
     if cached is None:
         return None
-    slug = metadata.strip_codex_context_variant_suffix(metadata._bare_codex_slug(str(model or "")))
+    slug = strip_codex_context_variant_suffix(_bare_codex_slug(str(model or "")))
     return cached.persistent_messages.get(slug)
 
 
 def _account_catalog_token(access_token: Any) -> str | None:
-    """The ChatGPT OAuth JWT that reads this account's Codex catalog, or None."""
+    """The ChatGPT OAuth JWT that reads this account's Codex catalog, or None.
+
+    Inside :func:`model_metadata_http.offline` with no catalog read yet in this process (the picker's
+    first open) it is None too: nothing could answer from memory, so neither the credential read nor
+    the ``agent.model_metadata`` import behind it is paid. Callers treat None as "unknown" (Daybreak
+    hidden, extended window unlabelled, Persistent/Ultrafast not refused). Once any catalog has been
+    remembered the lookup runs as before and answers from memory only."""
+    if model_metadata_http.is_offline() and not _catalogs:
+        return None
     from hermes_cli.auth_constants import AuthError, _decode_jwt_claims
     # Only a ChatGPT OAuth JWT reads this catalog; a caller's pre-init key (an OpenAI API key on a
     # profile that also has one) is not this account's credential, so use the stored Codex login.
@@ -196,7 +207,6 @@ def codex_account_offers_tier(
     token = _account_catalog_token(access_token)
     if token is None:
         return None
-    from agent.model_metadata import _bare_codex_slug
     supported = _tiers_for_model(token, base, _bare_codex_slug(str(model or "")))
     return None if supported is None else tier in supported
 
@@ -213,7 +223,6 @@ def codex_account_offers_persistent(
     token = _account_catalog_token(access_token)
     if token is None:
         return None
-    from agent.model_metadata import _bare_codex_slug
     levels = _reasoning_levels_for_model(token, base, _bare_codex_slug(str(model or "")))
     return None if levels is None else "persistent" in levels
 
@@ -285,7 +294,6 @@ def daybreak_offered(model: Any, *, provider: Any = None, base_url: Any = None, 
     token = _account_catalog_token(access_token)
     if token is None:
         return False
-    from agent.model_metadata import _bare_codex_slug
     programs = _cyber_programs_for_model(token, base, _bare_codex_slug(str(model or "")))
     return bool(programs) and DAYBREAK_PROGRAM in programs
 
@@ -316,19 +324,19 @@ def extended_context_window(model: Any, *, provider: Any = None, base_url: Any =
     """The budget a ``-900k`` pick resolves to on this account (the picker's toggle label), or None when this
     account's catalog gives it no larger window than the base, the route is not the subscription, or it is unread."""
     from agent.codex_headers import CODEX_AUX_BASE_URL, is_official_codex_base_url
-    from agent import model_metadata as metadata
     from hermes_cli.models import normalize_provider
     base = str(base_url or "").strip() or CODEX_AUX_BASE_URL
     if not provider or normalize_provider(provider) != "openai-codex" or not is_official_codex_base_url(base):
         return None
-    if not str(model or "").lower().endswith(metadata.CODEX_CONTEXT_VARIANT_SUFFIX):
+    if not str(model or "").lower().endswith(CODEX_CONTEXT_VARIANT_SUFFIX):
         return None
     token = _account_catalog_token(access_token)
     if token is None:
         return None
+    from agent import model_metadata as metadata  # heavy: only once a token and a catalog are in play
     # This account's own catalog entry only: a window above the base's is what the opt-in really buys here.
     ctx, source = metadata._resolve_codex_oauth_context_length_with_source(str(model), token, base)
-    base_ctx, _ = metadata._resolve_codex_oauth_context_length_with_source(metadata.strip_codex_context_variant_suffix(str(model)), token, base)
+    base_ctx, _ = metadata._resolve_codex_oauth_context_length_with_source(strip_codex_context_variant_suffix(str(model)), token, base)
     return ctx if source in {"live", "memory"} and ctx and base_ctx and ctx > base_ctx else None
 
 
