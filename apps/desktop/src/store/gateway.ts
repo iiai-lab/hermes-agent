@@ -1058,6 +1058,7 @@ export async function requestGatewayForAgent<T>(
 
   if (await probePrimaryRider(connectionId, key, scope, spawnPriority)) {
     traceAgentRoute(scope, 'primary-shared')
+    discardUnopenedSecondary(scope)
 
     const { gateway, result } = await requestOnPrimaryGateway<T>(method, { ...params, profile: key }, timeoutMs, signal)
     g.dialFailures.delete(scope)
@@ -1206,24 +1207,53 @@ function reopenAfterRedial(entry: Secondary, wasActive: boolean): void {
     })
 }
 
+/** A route that rides the primary socket owns none. A relay lease taken before that was known left an
+ *  entry that never dialed; drop it so a wake nudge cannot dial it as a duplicate (#120005). */
+function discardUnopenedSecondary(scope: string): void {
+  const entry = g.secondaries.get(scope)
+
+  if (
+    !entry ||
+    entry.lastOpenedAt !== 0 ||
+    entry.activeRequests > 0 ||
+    entry.connectPromise ||
+    entry.reconnecting ||
+    isOpen(entry.gateway) ||
+    g.activeKey === scope
+  ) {
+    return
+  }
+
+  disposeSecondary(entry, 'route rides the primary socket')
+  g.secondaries.delete(scope)
+}
+
 /**
  * Pin the pooled socket for one relay route open across drain ticks. Returns
- * a once-only release. Local routes (null/empty or explicit `local` source)
- * are deliberately EXEMPT and get a no-op release: a relay pin would keep a
- * local socket open past the point where retireLocalProfileGateways means to
- * drop it (see that note). Local relay traffic is
- * either the primary socket (no churn) or a short-lived local dial — never
- * the remote reconnect flood this retention exists to stop.
+ * a once-only release. Local registry routes are pinned like remote ones: the
+ * host gateway's lifetime does not depend on renderer pins (Desktop has no idle
+ * reaper for local backends), and an unpinned local route cost a dial and a
+ * teardown per tick. retireLocalProfileGateways still closes a leased socket.
+ *
+ * No-op (no entry) for a route that holds no socket of its own: the legacy
+ * null/empty source, the primary's own route and a known primary rider. An
+ * undialed entry for those would be dialed by the next wake nudge as a second
+ * socket to the same backend (#120005).
  */
 export function retainGatewayForRelay(connectionId: null | string, profile: string): () => void {
   const key = normKey(profile)
   const connection = String(connectionId ?? '').trim()
 
-  if (!connection || connection === 'local') {
+  if (!connection) {
     return () => undefined
   }
 
   const scope = registryBackendScopeKey(connection, key)
+
+  if (isPrimaryRegistryRoute(connection, key) || isPrimaryRider(scope)) {
+    return () => undefined
+  }
+
   const entry = g.secondaries.get(scope) ?? createSecondary(key, connection)
 
   if (!Number.isFinite(entry.relayRetainCount)) {
