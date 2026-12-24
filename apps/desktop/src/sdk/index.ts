@@ -1285,8 +1285,8 @@ export const host = {
   /** Pin a route's gateway socket open across repeated `requestProfile`
    *  calls (#93594: the bot-relay drain loop was dialing and tearing down a
    *  fresh WebSocket per registered connection per tick). Returns a once-only
-   *  release. Local routes are exempt (no-op release): the host gateway's
-   *  lifetime does not depend on renderer pins. Feature-detect on older desktops
+   *  release. Local registry routes are pinned like remote ones; a route that
+   *  rides the primary socket needs no pin (no-op release). Feature-detect on older desktops
    *  (`typeof host.retainProfileSocket === 'function'`). */
   retainProfileSocket: (route: PluginProfileRoute | string): (() => void) => {
     if (typeof route === 'string' || !route) {

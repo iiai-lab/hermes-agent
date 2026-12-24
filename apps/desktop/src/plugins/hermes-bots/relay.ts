@@ -99,8 +99,8 @@ const relay: RelayLifecycle = {
 // open (host.retainProfileSocket) so drain RPCs reuse ONE persistent
 // WebSocket instead of dialing and tearing down a fresh one per tick.
 // Feature-detected — older shells lack the door and fall back to per-call
-// leases. Local routes get a no-op release inside the host (idle-reaper
-// exemption). stopBotRelay releases everything.
+// leases. The host skips routes that ride the primary socket (no-op release).
+// stopBotRelay releases everything.
 const relayRouteRetentions = new Map<string, () => void>()
 // Claimed envelopes remain pinned to their sender until terminal reply ACK.
 // The sender's durable claimed directory restores these after renderer restart.

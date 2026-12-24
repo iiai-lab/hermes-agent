@@ -8,11 +8,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 // dial + teardown per registered connection every 4 seconds, flooding the
 // gateway logs with connect/disconnect pairs. retainGatewayForRelay pins the
 // route's pooled entry for the relay's active lifetime; releasing (stopBotRelay
-// / plugin dispose) restores dispose-at-refcount-0. Local routes are exempt so
-// the idle reaper can still reclaim spawned local backends.
+// / plugin dispose) restores dispose-at-refcount-0. Local registry routes are
+// pinned the same way (see the local describe below).
 
 const gatewayMocks = vi.hoisted(() => ({
   constructions: 0,
+  instances: [] as { close: ReturnType<typeof vi.fn> }[],
   connect: vi.fn(async (_wsUrl: string): Promise<void> => undefined),
   setConnection: vi.fn(),
   setGatewayState: vi.fn()
@@ -24,14 +25,15 @@ vi.mock('@/hermes', () => ({
     connectionState = 'closed'
     constructor() {
       gatewayMocks.constructions += 1
+      gatewayMocks.instances.push(this)
     }
     connect = async (wsUrl: string): Promise<void> => {
       await gatewayMocks.connect(wsUrl)
       this.connectionState = 'open'
     }
-    close = (): void => {
+    close = vi.fn((): void => {
       this.connectionState = 'closed'
-    }
+    })
     request = async (): Promise<unknown> => ({})
     onEvent = vi.fn(() => () => {})
     onState = vi.fn(() => () => {})
@@ -48,8 +50,11 @@ const {
   configureGatewayRegistry,
   pruneSecondaryGateways,
   requestGatewayForAgent,
+  reconnectSecondaryGateways,
   retainGatewayForRelay,
-  setPrimaryGateway
+  retireLocalProfileGateways,
+  setPrimaryGateway,
+  setPrimaryGatewayConnectionId
 } = await import('./gateway')
 
 const agentConn = {
@@ -61,10 +66,22 @@ const agentConn = {
   wsUrl: 'wss://homelab.invalid/api/ws?token=fake-test-token'
 }
 
+const localConn = {
+  baseUrl: 'http://127.0.0.1:9120',
+  mode: 'local',
+  profile: 'research',
+  token: 'fake-test-token',
+  wsUrl: 'ws://127.0.0.1:9120/api/ws?token=fake-test-token'
+}
+
+const settle = (): Promise<void> => new Promise(resolve => setTimeout(resolve, 20))
+
 function installDesktop(): void {
   ;(window as unknown as { hermesDesktop: unknown }).hermesDesktop = {
     getConnection: vi.fn(async () => agentConn),
-    getConnectionFor: vi.fn(async () => agentConn)
+    getConnectionFor: vi.fn(async ({ connectionId }: { connectionId: string }) =>
+      connectionId === 'local' ? localConn : agentConn
+    )
   }
 }
 
@@ -73,10 +90,12 @@ beforeEach(() => {
   setPrimaryGateway({ connectionState: 'open' } as never, 'default')
   installDesktop()
   gatewayMocks.constructions = 0
+  gatewayMocks.instances.length = 0
 })
 
 afterEach(() => {
   closeSecondaryGateways()
+  setPrimaryGatewayConnectionId(null, null)
   vi.clearAllMocks()
   delete (window as unknown as { hermesDesktop?: unknown }).hermesDesktop
 })
@@ -142,18 +161,90 @@ describe('bot-relay gateway retention (#93594)', () => {
     expect(gatewayMocks.constructions).toBe(2)
   })
 
-  it('local routes are exempt: retention is a no-op so the idle reaper can reclaim spawned backends', () => {
-    // Pinning a local route would keep the secondaries touch-loop pinging its
-    // Electron-spawned backend forever, defeating the idle reaper
-    // (gateway.ts local-backend lifecycle). Both the null/legacy and explicit
-    // `local` source ids must decline the pin.
-    const releaseNull = retainGatewayForRelay(null, 'research')
-    const releaseLocal = retainGatewayForRelay('local', 'research')
+  it('a null/legacy source id is not a registry route: retention is a no-op', () => {
+    const release = retainGatewayForRelay(null, 'research')
 
-    // No entry was created or pinned — nothing dials, nothing retains.
     expect(gatewayMocks.constructions).toBe(0)
 
-    releaseNull()
-    releaseLocal()
+    release()
+  })
+})
+
+// Local registry routes are pinned like remote ones. The old exemption guarded a Desktop-owned
+// idle reaper that no longer exists: every local profile attaches to the one host gateway, whose
+// lifetime does not depend on renderer pins, so an unpinned local route only paid a dial and a
+// teardown per tick (a `client.hello` cut before its reply on the host gateway, every 60s).
+describe('bot-relay gateway retention on local routes', () => {
+  it('a retained local route holds ONE persistent socket across ticks', async () => {
+    const release = retainGatewayForRelay('local', 'research')
+
+    for (let tick = 0; tick < 5; tick += 1) {
+      await requestGatewayForAgent('local', 'research', 'profiles.list', {})
+    }
+
+    expect(gatewayMocks.constructions).toBe(1)
+    expect(gatewayMocks.connect).toHaveBeenCalledTimes(1)
+
+    release()
+  })
+
+  it('release drops the local pin: the next tick redials', async () => {
+    const release = retainGatewayForRelay('local', 'research')
+
+    await requestGatewayForAgent('local', 'research', 'profiles.list', {})
+    release()
+    await requestGatewayForAgent('local', 'research', 'profiles.list', {})
+
+    expect(gatewayMocks.constructions).toBe(2)
+  })
+
+  it('retireLocalProfileGateways still closes a relay-leased local socket', async () => {
+    const release = retainGatewayForRelay('local', 'research')
+
+    await requestGatewayForAgent('local', 'research', 'profiles.list', {})
+    expect(gatewayMocks.instances[0].close).not.toHaveBeenCalled()
+
+    retireLocalProfileGateways('research')
+    expect(gatewayMocks.instances[0].close).toHaveBeenCalledOnce()
+
+    // Releasing the dead entry's lease neither throws nor reopens anything.
+    release()
+    reconnectSecondaryGateways()
+    await settle()
+    expect(gatewayMocks.constructions).toBe(1)
+    expect(gatewayMocks.connect).toHaveBeenCalledTimes(1)
+  })
+
+  it('the primary profile route rides the primary socket: no pin, no second socket to the host gateway', () => {
+    setPrimaryGateway({ connectionState: 'open' } as never, 'research')
+    setPrimaryGatewayConnectionId('local', 'local', 'research')
+
+    const release = retainGatewayForRelay('local', 'research')
+
+    reconnectSecondaryGateways()
+    expect(gatewayMocks.constructions).toBe(0)
+
+    release()
+  })
+
+  it('a route that rides the primary backend leaves no undialed pinned entry for a wake to dial', async () => {
+    const request = vi.fn(async () => ({}))
+    setPrimaryGateway({ connectionState: 'open', request } as never, 'default')
+    setPrimaryGatewayConnectionId('local', 'local', 'default')
+    ;(window as unknown as { hermesDesktop: { getConnectionFor: unknown } }).hermesDesktop.getConnectionFor = vi.fn(
+      async () => ({ ...localConn, sharedPrimary: true })
+    )
+
+    // The relay pins before its first request can learn the route rides the primary socket.
+    const release = retainGatewayForRelay('local', 'research')
+
+    await requestGatewayForAgent('local', 'research', 'profiles.list', {})
+    expect(request).toHaveBeenCalledOnce()
+
+    reconnectSecondaryGateways({ forceOpenSockets: true })
+    await settle()
+    expect(gatewayMocks.connect).not.toHaveBeenCalled()
+
+    release()
   })
 })

@@ -111,8 +111,8 @@ export interface Secondary {
    * without retention each tick dialed and tore down a fresh WebSocket per
    * connection (refcount hit 0 → dispose). Counted, not boolean, so relay
    * retention can never clobber (or be clobbered by) the foreground
-   * `retained` flag. Only non-local registry routes are ever counted here —
-   * see retainGatewayForRelay.
+   * `retained` flag. Only routes with a socket of their own are counted here
+   * (never the primary or a primary rider) — see retainGatewayForRelay.
    */
   relayRetainCount: number
   /** A one-off request on this dial went unanswered: its close line is never skipped (`noteOneOff`). */
